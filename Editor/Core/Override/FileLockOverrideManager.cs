@@ -63,6 +63,7 @@ namespace FRGVersionControl.Core.OverrideMode
         }
 
         private volatile Snapshot m_Snapshot;
+        private readonly CacheSequencer m_SnapshotSeq = new CacheSequencer();
         private bool m_Initialized;
         private double m_NextRetryAt;
 
@@ -105,6 +106,7 @@ namespace FRGVersionControl.Core.OverrideMode
         /// failure is never treated as "no overrides"). Returns whether the read succeeded.</summary>
         public bool RefreshFromCore()
         {
+            long seq = m_SnapshotSeq.Begin();
             try
             {
                 var client = FileLockManager.Instance.IpcClient;
@@ -112,7 +114,8 @@ namespace FRGVersionControl.Core.OverrideMode
                 var r = client.InvokeRawAsync("override.list", "{}", client.BuildDefaultContext()).GetAwaiter().GetResult();
                 if (!r.Ok) return false;
                 var parsed = JsonUtility.FromJson<ListEnvelope>(r.RawLine);
-                Publish(parsed?.result?.entries);
+                var entries = parsed?.result?.entries;
+                m_SnapshotSeq.TryPublish(seq, () => Publish(entries));
                 return true;
             }
             catch (Exception e)
@@ -199,7 +202,7 @@ namespace FRGVersionControl.Core.OverrideMode
             if (!outcome.Delivered(out error)) return false;
 
             var body = JsonUtility.FromJson<ChangeEnvelope>(outcome.Raw.RawLine)?.result;
-            if (body?.snapshot != null) Publish(body.snapshot);
+            if (body?.snapshot != null) m_SnapshotSeq.PublishLocalEdit(() => Publish(body.snapshot));
             var failure = body?.failed?.FirstOrDefault(f => PathKey.Same(f.path, assetPath));
             if (failure != null)
             {
@@ -237,7 +240,7 @@ namespace FRGVersionControl.Core.OverrideMode
             if (!outcome.Delivered(out error)) return false;
 
             var body = JsonUtility.FromJson<ChangeEnvelope>(outcome.Raw.RawLine)?.result;
-            if (body?.snapshot != null) Publish(body.snapshot);
+            if (body?.snapshot != null) m_SnapshotSeq.PublishLocalEdit(() => Publish(body.snapshot));
             FileLockProjectWindowOverlay.RepaintProjectWindow();
 
             var failure = body?.failed?.FirstOrDefault(f => PathKey.Same(f.path, assetPath));
@@ -273,7 +276,7 @@ namespace FRGVersionControl.Core.OverrideMode
             var outcome = Invoke("override.forget", "{\"paths\":[\"" + SvnCommandRunner.IpcEscape(assetPath) + "\"]}");
             if (!outcome.Delivered(out error)) return false;
             var body = JsonUtility.FromJson<ChangeEnvelope>(outcome.Raw.RawLine)?.result;
-            if (body?.snapshot != null) Publish(body.snapshot);
+            if (body?.snapshot != null) m_SnapshotSeq.PublishLocalEdit(() => Publish(body.snapshot));
             FileLockProjectWindowOverlay.RepaintProjectWindow();
             return true;
         }

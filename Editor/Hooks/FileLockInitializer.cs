@@ -20,8 +20,7 @@ namespace FRGVersionControl.Hooks
 
             if (manager.IsInitialized)
             {
-                // Refresh lock cache on startup
-                manager.RefreshLockCache();
+                manager.RequestBackgroundRefresh();
             }
 
             // Phase 2 Stage 3: initialize the ignore-on-commit manager (loads

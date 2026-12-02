@@ -260,6 +260,7 @@ namespace FRGVersionControl.UI
             m_HistoryView = new HistoryTabView(m_DiffPane, Repaint);
             m_DiffPath = null;
             SvnStatusCache.SnapshotUpdated += OnSnapshotUpdated;
+            FileLockManager.Instance.LockCacheChanged += Repaint;
             EnsureConflictIconLoaded();
             // Trigger an initial refresh so the panel populates on first open.
             // Fire-and-forget; OnSnapshotUpdated will repaint when ready.
@@ -275,6 +276,7 @@ namespace FRGVersionControl.UI
         private void OnDisable()
         {
             SvnStatusCache.SnapshotUpdated -= OnSnapshotUpdated;
+            FileLockManager.Instance.LockCacheChanged -= Repaint;
             m_DiffPane?.Dispose();
             m_HistoryView?.Dispose();
             // Phase 4 polish: destroy any lingering preview textures (Unity does NOT garbage-collect

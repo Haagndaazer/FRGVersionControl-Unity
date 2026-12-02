@@ -188,6 +188,8 @@ namespace FRGVersionControl.Hooks
                 });
             }
 
+            if (lockedByOther.Count > 0) FileLockManager.Instance.RequestBackgroundRefresh();
+
             // Now handle files that need to be locked
             if (filesToLock.Count > 0)
             {
@@ -1025,11 +1027,7 @@ namespace FRGVersionControl.Hooks
 
             if (hasLockableFiles || movedAssets.Length > 0)
             {
-                // Refresh locks to detect if new file is already locked by another user
-                FileLockManager.Instance.RefreshLockCache();
-
-                // Refresh git status cache and repaint to show icons
-                FileLockProjectWindowOverlay.RefreshGlobalSvnStatusCache();
+                FileLockManager.Instance.RequestBackgroundRefresh();
                 FileLockProjectWindowOverlay.RepaintProjectWindow();
             }
 

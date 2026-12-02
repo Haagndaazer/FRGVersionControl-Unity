@@ -31,6 +31,7 @@ namespace FRGVersionControl.Core.IpcClient
             public string lockState;
             public string lockOwner;
             public long lockedRev;
+            public bool outOfDate;
         }
 
         [Serializable]
@@ -92,7 +93,7 @@ namespace FRGVersionControl.Core.IpcClient
             lockOwner = e.lockOwner ?? "",
             changelist = string.IsNullOrEmpty(e.changelist) ? null : e.changelist,
             revision = 0,
-            outOfDate = false,
+            outOfDate = e.outOfDate,
         };
 
         public static List<SvnStatusEntry> ParseStatusEntries(string rawJson)
@@ -117,10 +118,25 @@ namespace FRGVersionControl.Core.IpcClient
         }
 
         /// <summary>Only entries whose lock state is not None.</summary>
-        public static Dictionary<string, SvnLockInfo> ParseLockMap(string rawJson)
+        public static Dictionary<string, SvnLockInfo> ParseLockMap(string rawJson) => LockMapOf(Entries(rawJson));
+
+        /// <summary>One upstream status read as the lock map plus the paths the server has a newer
+        /// change for (<c>outOfDate</c>, keyed by <see cref="PathKey"/>).</summary>
+        public static UpstreamSnapshot ParseUpstreamSnapshot(string rawJson)
+        {
+            var entries = Entries(rawJson);
+            var outOfDate = new HashSet<string>(PathKey.Comparer);
+            foreach (var e in entries)
+            {
+                if (e != null && e.outOfDate && !string.IsNullOrEmpty(e.path)) outOfDate.Add(PathKey.Normalize(e.path));
+            }
+            return new UpstreamSnapshot(LockMapOf(entries), outOfDate);
+        }
+
+        private static Dictionary<string, SvnLockInfo> LockMapOf(StatusEntryShim[] entries)
         {
             var dict = new Dictionary<string, SvnLockInfo>(StringComparer.Ordinal);
-            foreach (var e in Entries(rawJson))
+            foreach (var e in entries)
             {
                 if (e == null || string.IsNullOrEmpty(e.path)) continue;
                 var state = MapLockState(e.lockState);

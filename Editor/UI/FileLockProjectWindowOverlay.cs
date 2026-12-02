@@ -42,7 +42,9 @@ namespace FRGVersionControl.UI
             "FRG Version Control → Version Control Panel → Changes tab to remove.");
 
         // Global cache for git status - event-driven, no expiration timer
-        private static System.Collections.Generic.Dictionary<string, SvnFileStatus> s_GlobalSvnStatusCache;
+        private static volatile System.Collections.Generic.Dictionary<string, SvnFileStatus> s_GlobalSvnStatusCache;
+        private static readonly CacheSequencer s_StatusSeq = new CacheSequencer();
+        private static readonly SingleFlight s_StatusFlight = new SingleFlight();
         private static bool s_CacheInitialized = false;
 
         static FileLockProjectWindowOverlay()
@@ -287,38 +289,59 @@ namespace FRGVersionControl.UI
             return SvnFileStatus.None;
         }
 
-        private static bool s_RefreshScheduled;
-
-        /// <summary>Coalesces overlay cache refreshes to one per editor tick. Unity invokes
+        /// <summary>Refreshes the overlay's status cache off the main thread. Unity invokes
         /// OnWillSaveAssets once per asset while it generates .meta files during a reimport, so
-        /// a synchronous refresh there ran one full `svn status` per imported file.</summary>
+        /// requests coalesce: one in flight, at most one more owed. A result that started before a
+        /// synchronous refresh landed is dropped.</summary>
         public static void ScheduleRefreshGlobalSvnStatusCache()
         {
-            if (s_RefreshScheduled) return;
-            s_RefreshScheduled = true;
-            EditorApplication.delayCall += () =>
+            if (!s_StatusFlight.TryStart()) return;
+            System.Threading.Tasks.Task.Run(RunBackgroundStatusRefreshes);
+        }
+
+        private static async System.Threading.Tasks.Task RunBackgroundStatusRefreshes()
+        {
+            do
             {
-                s_RefreshScheduled = false;
-                try { RefreshGlobalSvnStatusCache(); }
-                catch (System.Exception ex) { Debug.LogWarning($"[FRGVersionControl] deferred status refresh failed: {ex.Message}"); }
-            };
+                try
+                {
+                    long seq = s_StatusSeq.Begin();
+                    var raw = await SvnCommandRunner.GetAllFileStatusesAsync().ConfigureAwait(false);
+                    if (raw != null && s_StatusSeq.TryPublish(seq, () => Publish(raw)))
+                    {
+                        SvnCommandRunner.s_UnityMainSync.Post(_ =>
+                        {
+                            try { EditorApplication.RepaintProjectWindow(); }
+                            catch { }
+                        }, null);
+                    }
+                }
+                catch (System.Exception ex)
+                {
+                    Debug.LogWarning($"[FRGVersionControl] Background status refresh failed (prior icons kept): {ex.Message} Use Refresh in the Version Control window to retry.");
+                }
+            } while (s_StatusFlight.Finish());
         }
 
         /// <summary>
-        /// Refresh the global git status cache by running a single git status command
-        /// This is called automatically on startup and when RepaintProjectWindow() is called
+        /// Synchronous refresh of the overlay's status cache (one `svn status`), for callers that need
+        /// fresh icons right after a user action. Also runs once on first draw.
         /// </summary>
         public static void RefreshGlobalSvnStatusCache()
         {
-            // Get all file statuses in one batch operation (Phase 2 Step F: SVN backend)
+            long seq = s_StatusSeq.Begin();
             var rawSvn = SvnCommandRunner.GetAllFileStatuses();
             if (rawSvn == null)
             {
                 s_CacheInitialized = true;
                 return;
             }
+            s_StatusSeq.TryPublish(seq, () => Publish(rawSvn));
+        }
+
+        private static void Publish(System.Collections.Generic.Dictionary<string, SvnFileStatus> rawSvn)
+        {
             // SVN emits paths with backslashes on Windows; Unity asset paths use forward slashes.
-            // Normalize at insert time so cache lookups by Unity asset path match.
             var fresh = new System.Collections.Generic.Dictionary<string, SvnFileStatus>(rawSvn.Count, PathKey.Comparer);
             foreach (var kv in rawSvn)
             {

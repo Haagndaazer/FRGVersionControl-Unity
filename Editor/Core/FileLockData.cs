@@ -264,4 +264,20 @@ namespace FRGVersionControl.Core
 
         public List<FileOperationResult> GetFailed() => results.Where(r => !r.success).ToList();
     }
+
+    /// <summary>One upstream status, read once: the lock map and the paths with a newer change on the
+    /// server (<c>outOfDate</c>, <see cref="PathKey"/>-normalised). Never mutated after construction.</summary>
+    public sealed class UpstreamSnapshot
+    {
+        public readonly Dictionary<string, FRGVersionControl.Core.Svn.SvnLockInfo> Locks;
+        public readonly HashSet<string> OutOfDate;
+
+        public UpstreamSnapshot(Dictionary<string, FRGVersionControl.Core.Svn.SvnLockInfo> locks, HashSet<string> outOfDate)
+        {
+            Locks = locks ?? new Dictionary<string, FRGVersionControl.Core.Svn.SvnLockInfo>();
+            OutOfDate = outOfDate ?? new HashSet<string>(PathKey.Comparer);
+        }
+
+        public bool IsOutOfDate(string path) => !string.IsNullOrEmpty(path) && OutOfDate.Contains(PathKey.Normalize(path));
+    }
 }

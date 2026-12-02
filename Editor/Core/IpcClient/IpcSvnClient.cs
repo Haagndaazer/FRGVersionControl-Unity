@@ -254,6 +254,7 @@ namespace FRGVersionControl.Core.IpcClient
 
             var id = "u" + Interlocked.Increment(ref m_RequestCounter).ToString();
             RequestCounts.AddOrUpdate(op, 1, (_, c) => c + 1);
+            if (argsJson.Contains("\"includeUpstream\":true")) RequestCounts.AddOrUpdate(op + "+upstream", 1, (_, c) => c + 1);
             if (s_TraceOp != null && s_TraceOp == op) m_Logger?.Info("IPC trace " + op + " " + Environment.StackTrace);
             var ctxJson = JsonUtility.ToJson(ctx);
             // Hand-build the envelope so we can splat args as a pre-serialized JSON fragment.
@@ -541,6 +542,24 @@ namespace FRGVersionControl.Core.IpcClient
                 var args = "{\"depth\":\"infinity\",\"includeUpstream\":true}";
                 var result = await InvokeRawAsync("status.allEntries", args, ctx, ct).ConfigureAwait(false);
                 return r.From(result, IpcResponseParsers.ParseLockMap);
+            }
+            catch (Exception ex)
+            {
+                r.Error = ex.Message;
+                return r;
+            }
+        }
+
+        /// <summary>The upstream status behind the lock map, read once into the lock map and the
+        /// out-of-date paths. Busy means a long-exclusive op is in flight: keep the prior cache.</summary>
+        public async Task<IpcMapResult<UpstreamSnapshot>> TryGetUpstreamSnapshotAsync(CancellationToken ct = default)
+        {
+            var r = new IpcMapResult<UpstreamSnapshot>();
+            if (!IsAvailable) { r.Error = "svn-core.exe is not available"; return r; }
+            try
+            {
+                var result = await InvokeRawAsync("status.allEntries", "{\"depth\":\"infinity\",\"includeUpstream\":true}", BuildDefaultContext(), ct).ConfigureAwait(false);
+                return r.From(result, IpcResponseParsers.ParseUpstreamSnapshot);
             }
             catch (Exception ex)
             {

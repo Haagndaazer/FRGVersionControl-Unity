@@ -19,6 +19,52 @@ namespace FRGVersionControl.Core.Svn
         public string line;
     }
 
+    [Serializable]
+    public class LockFailure
+    {
+        public string path;
+        public string svnCode;
+        public string heldBy;
+        public string line;
+    }
+
+    /// <summary>Per-path outcome of <c>lock.acquire</c> (SVN_CORE_API.md §5.3). <c>unknown</c> holds
+    /// paths whose request was abandoned (busy / still_running / pipe lost): the core may still have
+    /// locked them, so callers must neither count them as locked nor as failed.</summary>
+    public sealed class LockOutcome
+    {
+        public bool success = true;
+        public string error;
+        public List<string> acquired = new List<string>();
+        public List<LockFailure> failed = new List<LockFailure>();
+        public List<string> unknown = new List<string>();
+        public string unknownReason;
+
+        public bool WasAcquired(string path) => acquired.Any(r => BatchOutcomes.PathsMatch(r, path));
+        public bool IsUnknown(string path) => unknown.Any(r => BatchOutcomes.PathsMatch(r, path));
+        public LockFailure FailureFor(string path) => failed.FirstOrDefault(f => BatchOutcomes.PathsMatch(f.path, path));
+    }
+
+    internal enum LockFailureKind
+    {
+        HeldByMe,
+        HeldByOther,
+        Other,
+    }
+
+    /// <summary>svn refuses to lock a path that is already locked, even by the same user from this or
+    /// another working copy (W160035, "already locked by user 'x'"). Held by me means the lock is mine.</summary>
+    internal static class LockFailureClassifier
+    {
+        public static LockFailureKind Classify(LockFailure failure, string myUsername)
+        {
+            if (failure == null || string.IsNullOrEmpty(failure.heldBy)) return LockFailureKind.Other;
+            return !string.IsNullOrEmpty(myUsername) && string.Equals(failure.heldBy, myUsername, StringComparison.OrdinalIgnoreCase)
+                ? LockFailureKind.HeldByMe
+                : LockFailureKind.HeldByOther;
+        }
+    }
+
     /// <summary>Per-path outcome of one or more batched <c>mutate.revert</c> requests
     /// (SVN_CORE_API.md §5.4). <c>unknown</c> holds paths whose request was abandoned
     /// (still_running / busy): the core may still have reverted them, so callers must say
@@ -100,6 +146,49 @@ namespace FRGVersionControl.Core.Svn
             if (env?.result == null) return;
             if (env.result.released != null) into.released.AddRange(env.result.released);
             if (env.result.failed != null) into.failed.AddRange(env.result.failed.Where(f => f != null && !string.IsNullOrEmpty(f.path)));
+        }
+
+        [Serializable]
+        private sealed class LockEnvelope
+        {
+            public LockBody result;
+        }
+
+        [Serializable]
+        private sealed class LockBody
+        {
+            public string[] acquired;
+            public LockFailure[] failed;
+        }
+
+        [Serializable]
+        private sealed class LockErrorEnvelope
+        {
+            public LockErrorBody error;
+        }
+
+        [Serializable]
+        private sealed class LockErrorBody
+        {
+            public LockFailure[] perPath;
+        }
+
+        public static void MergeLock(LockOutcome into, string rawLine)
+        {
+            var env = SafeParse<LockEnvelope>(rawLine);
+            if (env?.result == null) return;
+            if (env.result.acquired != null) into.acquired.AddRange(env.result.acquired.Where(p => !string.IsNullOrEmpty(p)));
+            if (env.result.failed != null) into.failed.AddRange(env.result.failed.Where(f => f != null && !string.IsNullOrEmpty(f.path)));
+        }
+
+        /// <summary>Per-path lock failures carried on a core error frame (`error.perPath`), or none.</summary>
+        public static List<LockFailure> ParseLockErrorPerPath(string rawLine)
+        {
+            var env = SafeParse<LockErrorEnvelope>(rawLine);
+            var list = new List<LockFailure>();
+            if (env?.error?.perPath == null) return list;
+            list.AddRange(env.error.perPath.Where(f => f != null && !string.IsNullOrEmpty(f.path)));
+            return list;
         }
 
         [Serializable]

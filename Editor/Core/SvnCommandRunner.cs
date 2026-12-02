@@ -385,6 +385,57 @@ namespace FRGVersionControl.Core.Svn
             return ExecuteIpcLock(paths, message, steal: false);
         }
 
+        /// <summary>One <c>lock.acquire</c> with the outcome per path: acquired, failed (with the
+        /// holder when svn says the path is already locked), or unknown when the request was
+        /// abandoned and may still have run.</summary>
+        public static LockOutcome LockWithOutcome(string[] paths, string comment)
+        {
+            if (paths == null || paths.Length == 0)
+                throw new ArgumentException("paths must be non-empty", nameof(paths));
+            var outcome = new LockOutcome();
+            var client = FRGVersionControl.Core.FileLockManager.Instance.IpcClient;
+            if (!client.IsAvailable)
+            {
+                outcome.success = false;
+                outcome.error = IpcUnavailable("lock.acquire").error;
+                return outcome;
+            }
+            const string op = "lock.acquire";
+            var extra = string.IsNullOrEmpty(comment) ? null : "\"comment\":\"" + IpcEscape(comment) + "\"";
+            FRGVersionControl.Core.IpcClient.IpcRawResult raw;
+            try
+            {
+                raw = client.InvokeRawAsync(op, PathsJson(paths, extra), client.BuildDefaultContext(), default, null, MainThreadBudget(op))
+                    .GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                raw = new FRGVersionControl.Core.IpcClient.IpcRawResult { Op = op, Ok = false, PipeLost = true, ErrorKind = "protocol", ErrorMessage = ex.Message };
+            }
+            if (raw.Ok)
+            {
+                BatchOutcomes.MergeLock(outcome, raw.RawLine);
+                return outcome;
+            }
+            if (raw.Busy || raw.StillRunning || raw.PipeLost)
+            {
+                outcome.unknown.AddRange(paths);
+                outcome.unknownReason = $"{raw.ErrorMessage?.Trim().TrimEnd('.')}. Refresh status to see the outcome before retrying.";
+                return outcome;
+            }
+            outcome.success = false;
+            outcome.error = FormatIpcError(raw, op);
+            var perPath = BatchOutcomes.ParseLockErrorPerPath(raw.RawLine);
+            foreach (var p in paths)
+            {
+                var hit = perPath.FirstOrDefault(f => BatchOutcomes.PathsMatch(f.path, p));
+                outcome.failed.Add(hit != null
+                    ? new LockFailure { path = p, svnCode = hit.svnCode, heldBy = hit.heldBy, line = hit.line }
+                    : new LockFailure { path = p, line = outcome.error });
+            }
+            return outcome;
+        }
+
         public static SvnResult LockForce(string[] paths, string message)
         {
             if (paths == null || paths.Length == 0)

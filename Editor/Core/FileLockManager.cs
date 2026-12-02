@@ -47,7 +47,18 @@ namespace FRGVersionControl.Core
         private const string ADMIN_CONFIG_PATH = "Assets/FRGVersionControl/admin-config.json";
         private const string LOCKABLE_TYPES_CONFIG_PATH = "Assets/FRGVersionControl/lockable-file-types.json";
 
-        private FileLocks m_CachedLocks;
+        private volatile FileLocks m_CachedLocks;
+        private readonly CacheSequencer m_LockSeq = new CacheSequencer();
+        private readonly SingleFlight m_BackgroundFlight = new SingleFlight();
+        private volatile FRGVersionControl.Core.OverrideMode.FileLockOverrideManager m_OverridesForBackground;
+
+        /// <summary>Main thread, after any change to the lock cache: a refresh landed or a lock was
+        /// taken or released here.</summary>
+        public event Action LockCacheChanged;
+
+        /// <summary>Main thread, after a background refresh landed, with the upstream status it read.
+        /// Not raised when the refresh was busy, failed, or was superseded by a newer result.</summary>
+        public event Action<UpstreamSnapshot> LockCacheRefreshed;
         private string m_UserEmail;
         private string m_UserName;
         private string m_MachineName;
@@ -472,21 +483,20 @@ namespace FRGVersionControl.Core
             skippedBusy = false;
             if (!m_Initialized) return false;
 
+            long seq = m_LockSeq.Begin();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             try
             {
-                var svnLockMap = TryRefreshViaIpc(out skippedBusy);
-                if (svnLockMap == null) return false;
+                var snapshot = TryRefreshViaIpc(out skippedBusy);
+                if (snapshot == null) return false;
                 IpcClient.ClearLoginRejected();
-                m_CachedLocks = FileLocks.FromSvnLockInfoMap(svnLockMap, LockOwnerIdentifier);
-
-                Debug.Log($"[FRGVersionControl] Refreshed locks: {m_CachedLocks.locks.Count} active locks");
-
-                // Refresh history cache (tied to lock refresh)
-                FileLockHistoryService.RefreshMergedHistory();
-
-                // Repaint Project window to update lock icons
-                FileLockProjectWindowOverlay.RepaintProjectWindow();
-
+                var fresh = FileLocks.FromSvnLockInfoMap(snapshot.Locks, LockOwnerIdentifier);
+                if (m_LockSeq.TryPublish(seq, () => m_CachedLocks = fresh))
+                {
+                    Debug.Log($"[FRGVersionControl] Refreshed locks: {fresh.locks.Count} active locks ({sw.ElapsedMilliseconds} ms)");
+                    FileLockProjectWindowOverlay.RepaintProjectWindow();
+                    RaiseLockCacheChanged();
+                }
                 return true;
             }
             catch (Exception e)
@@ -496,23 +506,17 @@ namespace FRGVersionControl.Core
             }
         }
 
-        private Dictionary<string, SvnLockInfo> TryRefreshViaIpc(out bool busy)
+        private UpstreamSnapshot TryRefreshViaIpc(out bool busy)
         {
             busy = false;
             try
             {
                 var client = IpcClient;
                 if (!client.IsAvailable) return null;
-                // Block via GetAwaiter().GetResult — safe because InvokeRawAsync internally
-                // uses ConfigureAwait(false) end-to-end and doesn't capture the editor
-                // sync context. Same blocking profile as the legacy CLI invocation.
-                var r = client.TryGetLockMapAsync().GetAwaiter().GetResult();
+                var r = client.TryGetUpstreamSnapshotAsync().GetAwaiter().GetResult();
                 if (r.Ok) return r.Value;
                 busy = r.Busy;
-                if (r.Busy)
-                    Debug.Log($"[FRGVersionControl] Lock refresh skipped — an SVN operation is in progress (prior cache kept): {r.Error}");
-                else
-                    Debug.LogWarning($"[FRGVersionControl] Lock refresh failed (prior cache kept): {r.Error}");
+                LogRefreshMiss(r.Busy, r.Error);
                 return null;
             }
             catch (Exception ex)
@@ -520,6 +524,161 @@ namespace FRGVersionControl.Core
                 Debug.LogWarning($"[FRGVersionControl] Lock refresh failed (prior cache kept): {ex.Message}");
                 return null;
             }
+        }
+
+        private static void LogRefreshMiss(bool busy, string error)
+        {
+            if (busy)
+                Debug.Log($"[FRGVersionControl] Lock refresh skipped — an SVN operation is in progress (prior cache kept): {error}");
+            else
+                Debug.LogWarning($"[FRGVersionControl] Lock refresh failed (prior cache kept): {error}");
+        }
+
+        /// <summary>Refreshes the lock cache off the main thread. At most one runs at a time; a request
+        /// while one runs owes exactly one more run afterwards. The new cache lands on the main thread
+        /// only if nothing newer (a later refresh, a lock taken here) landed first.</summary>
+        public void RequestBackgroundRefresh()
+        {
+            if (!m_Initialized) return;
+            if (SvnCommandRunner.IsMainThread)
+            {
+                var overrides = FRGVersionControl.Core.OverrideMode.FileLockOverrideManager.Instance;
+                m_OverridesForBackground = overrides.IsInitialized ? overrides : null;
+            }
+            if (!m_BackgroundFlight.TryStart()) return;
+            Task.Run(RunBackgroundRefreshes);
+        }
+
+        private async Task RunBackgroundRefreshes()
+        {
+            do
+            {
+                try
+                {
+                    await BackgroundRefreshOnce().ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning($"[FRGVersionControl] Background lock refresh failed (prior cache kept): {ex.Message} Use Refresh in the Version Control window to retry.");
+                }
+            } while (m_BackgroundFlight.Finish());
+        }
+
+        private async Task BackgroundRefreshOnce()
+        {
+            if (!m_Initialized) return;
+            long seq = m_LockSeq.Begin();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var r = await IpcClient.TryGetUpstreamSnapshotAsync().ConfigureAwait(false);
+            long fetchMs = sw.ElapsedMilliseconds;
+            if (!r.Ok)
+            {
+                LogRefreshMiss(r.Busy, r.Error);
+                return;
+            }
+            var snapshot = r.Value;
+            var fresh = FileLocks.FromSvnLockInfoMap(snapshot.Locks, LockOwnerIdentifier);
+            m_OverridesForBackground?.RefreshFromCore();
+            SvnCommandRunner.s_UnityMainSync.Post(_ => PublishBackgroundRefresh(seq, fresh, snapshot, fetchMs), null);
+        }
+
+        private void PublishBackgroundRefresh(long seq, FileLocks fresh, UpstreamSnapshot snapshot, long fetchMs)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            if (!m_LockSeq.TryPublish(seq, () => m_CachedLocks = fresh))
+            {
+                Debug.Log("[FRGVersionControl] Background lock refresh superseded by a newer result; kept the newer one.");
+                return;
+            }
+            IpcClient.ClearLoginRejected();
+            FileLockProjectWindowOverlay.RepaintProjectWindow();
+            try { LockCacheChanged?.Invoke(); }
+            catch (Exception ex) { Debug.LogWarning($"[FRGVersionControl] LockCacheChanged subscriber threw: {ex.Message}"); }
+            try { LockCacheRefreshed?.Invoke(snapshot); }
+            catch (Exception ex) { Debug.LogWarning($"[FRGVersionControl] LockCacheRefreshed subscriber threw: {ex.Message}"); }
+            Debug.Log($"[FRGVersionControl] Refreshed locks: {fresh.locks.Count} active locks (fetch {fetchMs} ms, main thread {sw.ElapsedMilliseconds} ms)");
+        }
+
+        private void RaiseLockCacheChanged()
+        {
+            SvnCommandRunner.s_UnityMainSync.Post(_ =>
+            {
+                try { LockCacheChanged?.Invoke(); }
+                catch (Exception ex) { Debug.LogWarning($"[FRGVersionControl] LockCacheChanged subscriber threw: {ex.Message}"); }
+            }, null);
+        }
+
+        /// <summary>Records locks just taken here without asking the server again. Outranks any refresh
+        /// that started before the lock; svn's wc.db write then triggers the reconciling refresh.</summary>
+        private void NoteLocked(IReadOnlyCollection<string> paths)
+        {
+            if (paths.Count == 0) return;
+            m_LockSeq.PublishLocalEdit(() =>
+            {
+                var copy = CopyOfCache();
+                foreach (var p in paths)
+                {
+                    copy.AddLock(new FileLock(p, LockOwnerIdentifier, LockOwnerIdentifier, Environment.MachineName) { lockId = null, lockState = "K" });
+                }
+                m_CachedLocks = copy;
+            });
+            FileLockProjectWindowOverlay.RepaintProjectWindow();
+            RaiseLockCacheChanged();
+        }
+
+        private void NoteUnlocked(IReadOnlyCollection<string> paths)
+        {
+            if (paths.Count == 0) return;
+            m_LockSeq.PublishLocalEdit(() =>
+            {
+                var copy = CopyOfCache();
+                foreach (var p in paths) copy.RemoveLock(p);
+                m_CachedLocks = copy;
+            });
+            FileLockProjectWindowOverlay.RepaintProjectWindow();
+            RaiseLockCacheChanged();
+        }
+
+        private FileLocks CopyOfCache()
+        {
+            var current = m_CachedLocks;
+            var copy = new FileLocks();
+            if (current != null) copy.locks.AddRange(current.locks);
+            return copy;
+        }
+
+        private enum LockAttempt
+        {
+            Locked,
+            AlreadyMine,
+            HeldByOther,
+            Unknown,
+            Failed,
+        }
+
+        private LockAttempt Interpret(LockOutcome outcome, string path, out string message, out FileLock holder)
+        {
+            message = null;
+            holder = null;
+            if (outcome.WasAcquired(path)) return LockAttempt.Locked;
+            if (outcome.IsUnknown(path))
+            {
+                message = $"Lock outcome unknown: {outcome.unknownReason}";
+                return LockAttempt.Unknown;
+            }
+            var failure = outcome.FailureFor(path);
+            switch (LockFailureClassifier.Classify(failure, LockOwnerIdentifier))
+            {
+                case LockFailureKind.HeldByMe:
+                    return LockAttempt.AlreadyMine;
+                case LockFailureKind.HeldByOther:
+                    holder = new FileLock(path, failure.heldBy, failure.heldBy, "") { lockId = null, lockState = "O" };
+                    message = $"File is locked by {failure.heldBy}. Ask them to release the lock, then save again.";
+                    return LockAttempt.HeldByOther;
+            }
+            var detail = failure?.line ?? outcome.error ?? "svn returned no result for this file.";
+            message = $"Failed to acquire SVN lock: {detail.Trim()} Refresh status and retry the lock.";
+            return LockAttempt.Failed;
         }
 
         /// <summary>
@@ -545,46 +704,29 @@ namespace FRGVersionControl.Core
                 return false;
             }
 
-            // Refresh to get latest state (defense-in-depth; LFS server arbitrates atomically
-            // so a stale local cache won't cause double-locks, but we want UI consistency).
-            RefreshLockCache();
-
-            // Check existing lock
-            var existingLock = m_CachedLocks.FindLock(assetPath);
-            if (existingLock != null)
+            var cached = m_CachedLocks?.FindLock(assetPath);
+            if (cached != null && string.Equals(cached.owner, LockOwnerIdentifier, StringComparison.OrdinalIgnoreCase))
             {
-                if (string.Equals(existingLock.owner, LockOwnerIdentifier, StringComparison.OrdinalIgnoreCase))
-                {
-                    // Already locked by us
+                return true;
+            }
+
+            var outcome = SvnCommandRunner.LockWithOutcome(new[] { assetPath }, "[FRGVersionControl] lock acquired");
+            switch (Interpret(outcome, assetPath, out errorMessage, out _))
+            {
+                case LockAttempt.Locked:
+                    NoteLocked(new[] { assetPath });
+                    FileLockHistoryService.RecordLock(assetPath, m_UserEmail, m_UserName, m_MachineName);
+                    Debug.Log($"[FRGVersionControl] Locked: {assetPath}");
                     return true;
-                }
-                else
-                {
-                    errorMessage = $"File is locked by {existingLock.ownerName} ({existingLock.owner})";
-                    return false;
-                }
+                case LockAttempt.AlreadyMine:
+                    NoteLocked(new[] { assetPath });
+                    RequestBackgroundRefresh();
+                    Debug.Log($"[FRGVersionControl] Already locked by you: {assetPath}");
+                    return true;
             }
-
-            // Acquire SVN lock
-            var result = SvnCommandRunner.Lock(new[] { assetPath }, "[FRGVersionControl] lock acquired");
-            if (!result.success)
-            {
-                errorMessage = $"Failed to acquire SVN lock: {(string.IsNullOrEmpty(result.error) ? result.output : result.error)}";
-                Debug.LogWarning($"[FRGVersionControl] {errorMessage}");
-                return false;
-            }
-
-            // Refresh cache to pick up the new lock
-            RefreshLockCache();
-
-            // Record history
-            FileLockHistoryService.RecordLock(assetPath, m_UserEmail, m_UserName, m_MachineName);
-
-            // Repaint Project window to show lock icon
-            FileLockProjectWindowOverlay.RepaintProjectWindow();
-
-            Debug.Log($"[FRGVersionControl] Locked: {assetPath}");
-            return true;
+            RequestBackgroundRefresh();
+            Debug.LogWarning($"[FRGVersionControl] {errorMessage}");
+            return false;
         }
 
         /// <summary>
@@ -662,15 +804,8 @@ namespace FRGVersionControl.Core
                 return false;
             }
 
-            // Refresh cache
-            RefreshLockCache();
-
-            // Record history
+            NoteUnlocked(new[] { assetPath });
             FileLockHistoryService.RecordUnlock(assetPath, m_UserEmail, m_UserName, m_MachineName, force);
-
-            // Repaint Project window to remove lock icon
-            FileLockProjectWindowOverlay.RepaintProjectWindow();
-
             Debug.Log($"[FRGVersionControl] Unlocked: {assetPath}");
             return true;
         }
@@ -871,44 +1006,44 @@ namespace FRGVersionControl.Core
                 return result;
             }
 
-            // Refresh once before iterating (defense-in-depth)
-            RefreshLockCache();
-
+            var cache = m_CachedLocks;
+            var nowMine = new List<string>();
             int successCount = 0;
+            bool cacheWasStale = false;
             foreach (var assetPath in lockablePaths)
             {
-                var existingLock = m_CachedLocks.FindLock(assetPath);
-                if (existingLock != null)
+                var cached = cache?.FindLock(assetPath);
+                if (cached != null && string.Equals(cached.owner, LockOwnerIdentifier, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (string.Equals(existingLock.owner, LockOwnerIdentifier, StringComparison.OrdinalIgnoreCase))
-                    {
-                        result.AddResult(assetPath, true, "Already locked by you");
-                        continue;
-                    }
-                    result.AddResult(assetPath, false,
-                        $"File is locked by {existingLock.ownerName} ({existingLock.owner})", existingLock);
+                    result.AddResult(assetPath, true, "Already locked by you");
                     continue;
                 }
 
-                var lockResult = SvnCommandRunner.Lock(new[] { assetPath }, "[FRGVersionControl] batch lock");
-                if (lockResult.success)
+                var outcome = SvnCommandRunner.LockWithOutcome(new[] { assetPath }, "[FRGVersionControl] batch lock");
+                switch (Interpret(outcome, assetPath, out var message, out var holder))
                 {
-                    result.AddResult(assetPath, true);
-                    FileLockHistoryService.RecordLock(assetPath, m_UserEmail, m_UserName, m_MachineName);
-                    successCount++;
-                }
-                else
-                {
-                    result.AddResult(assetPath, false,
-                        $"Failed to acquire SVN lock: {(string.IsNullOrEmpty(lockResult.error) ? lockResult.output : lockResult.error)}");
+                    case LockAttempt.Locked:
+                        result.AddResult(assetPath, true);
+                        FileLockHistoryService.RecordLock(assetPath, m_UserEmail, m_UserName, m_MachineName);
+                        nowMine.Add(assetPath);
+                        successCount++;
+                        break;
+                    case LockAttempt.AlreadyMine:
+                        result.AddResult(assetPath, true, "Already locked by you");
+                        nowMine.Add(assetPath);
+                        cacheWasStale = true;
+                        break;
+                    default:
+                        result.AddResult(assetPath, false, message, holder);
+                        cacheWasStale = true;
+                        break;
                 }
             }
 
-            // Single refresh + repaint at the end
+            NoteLocked(nowMine);
+            if (cacheWasStale) RequestBackgroundRefresh();
             if (successCount > 0)
             {
-                RefreshLockCache();
-                FileLockProjectWindowOverlay.RepaintProjectWindow();
                 Debug.Log($"[FRGVersionControl] Batch locked {successCount} file(s) (best-effort; partial failures preserved)");
             }
 
@@ -1067,8 +1202,7 @@ namespace FRGVersionControl.Core
             {
                 FileLockHistoryService.RecordUnlocksLocal(released, m_UserEmail, m_UserName, m_MachineName, force);
                 FileLockHistoryService.RecordUnlocksIpcAsync(released, m_UserEmail, m_UserName, m_MachineName, force).GetAwaiter().GetResult();
-                RefreshLockCache();
-                FileLockProjectWindowOverlay.RepaintProjectWindow();
+                NoteUnlocked(released);
                 Debug.Log($"[FRGVersionControl] Batch unlocked {released.Count} file(s) (best-effort)");
             }
 

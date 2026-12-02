@@ -1,170 +1,166 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using UnityEditor;
 using UnityEngine;
 using FRGVersionControl.Core.Svn;
 
 namespace FRGVersionControl.Core.OverrideMode
 {
+    internal enum ModeAChoice
+    {
+        KeepForNow,
+        KeepAndMuteForSession,
+        Discard,
+    }
+
     /// <summary>
-    /// Periodic reconciliation of override-mode invariants.
-    ///
-    /// Phase 2 Step E SVN port — surface area shrunk vs the LFS version:
-    ///   Mode A — upstream changed file while override active. Detected via the
-    ///            `outOfDate` flag from `svn status -u --xml`. User chooses Discard or Cancel.
-    ///   Mode B — upstream lock released while override active. Detected via diff between
-    ///            registry's lock_holder_at_start and current StatusUpstreamAll lock map.
-    ///            Non-modal notification with prompt to convert to lock+commit.
-    ///   Mode F (silent restore-source clobber) — DROPPED. Depended on stash file
-    ///            (svn shelve unavailable in 1.14.5; Phase 1 Addendum Test 3).
-    ///   Mode G (read-only drift)               — DROPPED. The only paths that re-apply
-    ///            svn:needs-lock read-only are svn revert (intentional end-of-override) and
-    ///            svn update bringing in a fresh upstream copy (Mode A territory).
-    ///   Mode H (staged-deletion leak)          — DROPPED. SVN has no index; analogous
-    ///            failure mode does not exist on this stack.
-    ///
-    /// Called from FileLockSyncService at the end of each sync cycle (default 5 min).
-    /// Mode B is invoked separately (after RefreshLockCache) so it sees the freshest lock map.
+    /// Checks every Ignore-on-Commit entry against the upstream status a background lock refresh
+    /// just read (one server call per sync, however many overrides exist):
+    ///   Mode A — the file changed on the server since the override started (`outOfDate`). The user
+    ///            keeps their edits unless they explicitly choose, and confirm, to discard them.
+    ///   Mode B — the lock the override was taken against has been released. Non-modal notice.
+    /// Runs on the main thread from <see cref="FileLockManager.LockCacheRefreshed"/>; waits while in
+    /// play mode, compiling, or importing. Modes F/G/H were dropped in the SVN port (Phase 2 §5.4).
     /// </summary>
     public static class OverrideReconciler
     {
-        private const string SUPPRESS_MODE_A_PREF = "FRGVersionControl.IgnoreOnCommit.SuppressModeAModal";
+        private const string MuteModeASessionKey = "FRGVersionControl.IgnoreOnCommit.ModeAMutedThisSession";
 
-        public static void RunOnce()
+        private static UpstreamSnapshot s_Deferred;
+
+        public static void Reconcile(UpstreamSnapshot snapshot)
         {
-            if (!FileLockOverrideManager.Instance.IsInitialized) return;
+            if (snapshot == null) return;
+            if (ShouldDefer())
+            {
+                if (s_Deferred == null) EditorApplication.update += RetryDeferred;
+                s_Deferred = snapshot;
+                return;
+            }
+            ReconcileNow(snapshot);
+        }
 
-            var entries = FileLockOverrideManager.Instance.GetAllOverrides();
+        private static bool ShouldDefer() =>
+            EditorApplication.isPlayingOrWillChangePlaymode || EditorApplication.isCompiling || EditorApplication.isUpdating;
+
+        private static void RetryDeferred()
+        {
+            if (ShouldDefer()) return;
+            EditorApplication.update -= RetryDeferred;
+            var snapshot = s_Deferred;
+            s_Deferred = null;
+            if (snapshot != null) ReconcileNow(snapshot);
+        }
+
+        private static void ReconcileNow(UpstreamSnapshot snapshot)
+        {
+            var manager = FileLockOverrideManager.Instance;
+            if (!manager.IsInitialized) return;
+            var entries = manager.GetAllOverrides();
             if (entries.Count == 0) return;
 
+            CheckModeB_LockReleasedUpstream(entries, snapshot);
             foreach (var entry in entries)
             {
-                CheckModeA_UpstreamChanged(entry);
+                if (snapshot.IsOutOfDate(entry.path)) CheckModeA_UpstreamChanged(entry);
             }
         }
 
-        // -------------------- Mode A: upstream changed file ----------------------
+        /// <summary>Maps the Mode A dialog's button (0 = Enter, 1 = Escape or closing the window, 2 = the
+        /// third button) to a choice. Only button 2 followed by a confirmed discard discards. Escape and
+        /// closing keep the edits and also mute Mode A warnings for every file until Unity restarts.</summary>
+        internal static ModeAChoice MapModeAChoice(int dialogButton, bool discardConfirmed)
+        {
+            if (dialogButton == 2 && discardConfirmed) return ModeAChoice.Discard;
+            return dialogButton == 1 ? ModeAChoice.KeepAndMuteForSession : ModeAChoice.KeepForNow;
+        }
+
+        /// <summary>The discard confirmation's button: only the explicit third button confirms; Enter
+        /// (button 0), Escape and closing (button 1) keep the edits.</summary>
+        internal static bool IsDiscardConfirmed(int confirmButton) => confirmButton == 2;
+
+        // -------------------- Mode A: file changed on the server ----------------------
 
         private static void CheckModeA_UpstreamChanged(OverrideEntry entry)
         {
-            // `svn status -u --xml <path>` reports `repos-status item="modified"` and
-            // sets the `outOfDate` flag if HEAD is newer than working-copy BASE for this path.
-            SvnStatusEntry status;
-            try
-            {
-                status = SvnCommandRunner.StatusUpstream(entry.path);
-            }
-            catch (Exception e)
-            {
-                Debug.LogWarning($"[FRGVersionControl.IgnoreOnCommit] Mode A status failed for '{entry.path}': {e.Message}");
-                return;
-            }
-            if (status == null || !status.outOfDate) return;
-
-            // Notify once per session per (file, current upstream rev) tuple.
-            // We don't have direct access to the head revision, so we use the post-edit
-            // hash + path as the dedup key — it changes if the user edits more, which
-            // resets the prompt (acceptable: re-confirms divergence after their re-save).
             string sessionKey = $"FRGVersionControl.IgnoreOnCommit.NotifiedModeA.{entry.path}";
             if (SessionState.GetBool(sessionKey, false)) return;
             SessionState.SetBool(sessionKey, true);
 
-            if (EditorPrefs.GetBool(SUPPRESS_MODE_A_PREF, false))
+            if (SessionState.GetBool(MuteModeASessionKey, false))
             {
-                Debug.Log($"[FRGVersionControl.IgnoreOnCommit] [suppressed] Mode A: upstream changed " +
-                          $"'{entry.path}' (was r{entry.pre_ignore_on_commit_revision}) while you have " +
-                          "ignore-on-commit active. Modal suppressed by user preference.");
+                Debug.Log($"[FRGVersionControl.IgnoreOnCommit] '{entry.path}' changed on the server while it is in " +
+                          "Ignore on Commit. Warnings are muted for this session; your local edits are kept.");
                 return;
             }
 
-            int choice = EditorUtility.DisplayDialogComplex(
-                "Ignore-on-commit conflicts upstream",
-                $"The file with ignore-on-commit active has changed upstream.\n\n" +
-                $"Path: {entry.path}\n" +
-                $"Your ignore-on-commit started at revision: r{entry.pre_ignore_on_commit_revision}\n\n" +
-                "What do you want to do?",
-                "Discard local edits (svn revert + accept upstream)",  // 0
-                "Cancel — decide later",                               // 1
-                "Suppress this dialog");                               // 2
+            string file = Path.GetFileName(entry.path);
+            int button = EditorUtility.DisplayDialogComplex(
+                "File changed on the server",
+                $"{file} changed on the server after you set Ignore on Commit on it " +
+                $"(you started from revision r{entry.pre_ignore_on_commit_revision}).\n\n" +
+                $"Path: {entry.path}\n\n" +
+                "Your local edits are kept unless you choose to discard them. Discarding throws away " +
+                "your local edits to this file and replaces it with the server's version.\n\n" +
+                "Keeping your edits silences this warning for this file until Unity restarts.",
+                "Keep my edits",
+                "Keep my edits, mute these warnings",
+                "Discard my edits…");
 
-            if (choice == 0)
+            bool confirmed = button == 2 && IsDiscardConfirmed(EditorUtility.DisplayDialogComplex(
+                "Discard your local edits?",
+                $"This throws away your local edits to {file} and replaces the file with the server's " +
+                "version. This cannot be undone.\n\n" + entry.path,
+                "Keep my edits",
+                "Cancel",
+                "Discard my edits and update"));
+
+            switch (MapModeAChoice(button, confirmed))
             {
-                string err;
-                if (!FileLockOverrideManager.Instance.ClearIgnoreOnCommit(entry.path, out err))
-                {
-                    Debug.LogError($"[FRGVersionControl.IgnoreOnCommit] Mode A ClearIgnoreOnCommit failed: {err} " +
-                                   "Your edits and the override are kept, and you will not be asked again this session; " +
-                                   "end the override from the Changes tab when ready.");
-                }
-                else
-                {
-                    // After ClearIgnoreOnCommit the file is reverted; an `svn update` brings in
-                    // the upstream version. Best-effort — failures non-fatal.
-                    var update = SvnCommandRunner.Update(entry.path);
-                    if (!update.success)
-                    {
-                        Debug.LogWarning($"[FRGVersionControl.IgnoreOnCommit] Mode A: svn update failed " +
-                                         $"after revert (run manually): {update.error}");
-                    }
-                }
+                case ModeAChoice.KeepAndMuteForSession:
+                    SessionState.SetBool(MuteModeASessionKey, true);
+                    break;
+                case ModeAChoice.Discard:
+                    DiscardAndUpdate(entry);
+                    break;
             }
-            else if (choice == 2)
+        }
+
+        private static void DiscardAndUpdate(OverrideEntry entry)
+        {
+            if (!FileLockOverrideManager.Instance.ClearIgnoreOnCommit(entry.path, out string err))
             {
-                EditorPrefs.SetBool(SUPPRESS_MODE_A_PREF, true);
+                Debug.LogError($"[FRGVersionControl.IgnoreOnCommit] Could not discard your edits to '{entry.path}': {err} " +
+                               "Your edits and Ignore on Commit are kept; end it from the Changes tab when ready.");
+                return;
             }
-            // choice == 1: nothing — user keeps working in override mode.
+            var update = SvnCommandRunner.Update(entry.path);
+            if (!update.success)
+            {
+                Debug.LogWarning($"[FRGVersionControl.IgnoreOnCommit] Your edits to '{entry.path}' were discarded, but the update " +
+                                 $"failed: {update.error} Run Update from the Version Control window to take the server's version.");
+            }
         }
 
         // -------------------- Mode B: lock released upstream ---------------------
-        //
-        // Called from FileLockSyncService AFTER RefreshLockCache so it sees the new state.
-        // Phase 2 Step E: switched from lock_id_at_start (LFS lock IDs were stable cross-WC)
-        // to lock_holder_at_start. SVN lock tokens are working-copy-internal, so we match by
-        // owner identity instead.
 
-        public static void CheckModeB_LockReleasedUpstream()
+        private static void CheckModeB_LockReleasedUpstream(List<OverrideEntry> entries, UpstreamSnapshot snapshot)
         {
-            if (!FileLockOverrideManager.Instance.IsInitialized) return;
-            var entries = FileLockOverrideManager.Instance.GetAllOverrides();
-            if (entries.Count == 0) return;
-
-            // Read the freshest lock map directly from the server — don't trust
-            // FileLockManager's cache here (Sync may have just refreshed it, but this is
-            // a safety net for the case where the cache disagrees with reality).
-            Dictionary<string, SvnLockInfo> currentLocks;
-            try
-            {
-                currentLocks = SvnCommandRunner.StatusUpstreamAll(null);
-            }
-            catch (Exception e)
-            {
-                Debug.LogWarning($"[FRGVersionControl.IgnoreOnCommit] Mode B status failed: {e.Message}");
-                return;
-            }
-            if (currentLocks == null) return;
+            var locks = new Dictionary<string, SvnLockInfo>(PathKey.Comparer);
+            foreach (var kv in snapshot.Locks) locks[PathKey.Normalize(kv.Key)] = kv.Value;
 
             foreach (var entry in entries)
             {
                 if (string.IsNullOrEmpty(entry.lock_holder_at_start)) continue;
 
-                // Try both backslash and forward-slash variants (SVN emits backslash on Windows).
-                string svnPath = entry.path.Replace('/', '\\');
-                SvnLockInfo current = null;
-                if (currentLocks.TryGetValue(svnPath, out current) ||
-                    currentLocks.TryGetValue(entry.path, out current))
+                if (locks.TryGetValue(PathKey.Normalize(entry.path), out var current) &&
+                    current != null &&
+                    current.state != LockState.None &&
+                    string.Equals(current.lockOwner, entry.lock_holder_at_start, StringComparison.OrdinalIgnoreCase))
                 {
-                    // still locked — check if same holder
-                    if (current != null &&
-                        current.state != LockState.None &&
-                        string.Equals(current.lockOwner, entry.lock_holder_at_start,
-                                      StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue; // same person still holds it
-                    }
+                    continue;
                 }
-                // Not in current lock map (or different holder) — original lock released.
 
                 string sessionKey = $"FRGVersionControl.IgnoreOnCommit.NotifiedModeB.{entry.path}.{entry.lock_holder_at_start}";
                 if (SessionState.GetBool(sessionKey, false)) continue;

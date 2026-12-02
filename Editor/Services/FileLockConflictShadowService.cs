@@ -174,6 +174,8 @@ namespace FRGVersionControl.Services
         private static long s_LastScanTicks;
         private const long DEBOUNCE_TICKS = TimeSpan.TicksPerMillisecond * 500;
 
+        private static long s_WalkedWcDbTicks;
+
         /// <summary>
         /// Eagerly find conflicted `.cs`/`.asmdef`/`.asmref` files and stub them BEFORE Unity's
         /// AssetDatabase notices, eliminating the transient compile-error flash that occurs when
@@ -188,8 +190,11 @@ namespace FRGVersionControl.Services
         {
             long now = DateTime.UtcNow.Ticks;
             if (!force && (now - s_LastScanTicks) < DEBOUNCE_TICKS) return;
+            long wcDbTicks = ReadWcDbTicks();
+            if (!force && wcDbTicks != 0 && wcDbTicks == System.Threading.Interlocked.Read(ref s_WalkedWcDbTicks)) return;
             s_LastScanTicks = now;
 
+            bool walkedCleanly = true;
             bool stubbedAny = false;
             foreach (var folder in new[] { "Assets", "Packages" })
             {
@@ -205,6 +210,7 @@ namespace FRGVersionControl.Services
                     catch (Exception ex)
                     {
                         Debug.LogWarning($"[FRGVersionControl] ScanAndStubNow enumerate failed for {pattern} under {folder}: {ex.Message}");
+                        walkedCleanly = false;
                         continue;
                     }
 
@@ -224,13 +230,34 @@ namespace FRGVersionControl.Services
                             s_StubbedPaths.Add(assetPath);
                             stubbedAny = true;
                         }
+                        else
+                        {
+                            walkedCleanly = false;
+                        }
                     }
                 }
             }
 
+            if (walkedCleanly && wcDbTicks != 0) System.Threading.Interlocked.Exchange(ref s_WalkedWcDbTicks, wcDbTicks);
+
             if (stubbedAny)
             {
                 UnityEditor.Compilation.CompilationPipeline.RequestScriptCompilation();
+            }
+        }
+
+        /// <summary>The working copy's wc.db modification time, or 0 when it cannot be read (the
+        /// caller then walks anyway).</summary>
+        private static long ReadWcDbTicks()
+        {
+            try
+            {
+                var path = Path.Combine(WorkingCopyLayout.WcRoot, ".svn", "wc.db");
+                return File.Exists(path) ? File.GetLastWriteTimeUtc(path).Ticks : 0;
+            }
+            catch
+            {
+                return 0;
             }
         }
 

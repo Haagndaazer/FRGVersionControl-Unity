@@ -52,11 +52,7 @@ namespace FRGVersionControl.Services
         {
             if (!hasFocus) return;
             if (!s_IsEnabled || !FileLockManager.AutoLockEnabled || !FileLockManager.Instance.IsInitialized) return;
-            // Cheap path: just re-sync. SyncNow is idempotent and the user expects fresh state on focus.
-            FileLockSyncService.SyncNow();
-            FileLockSyncService.ResetTimer();
-            // Phase 4 Step 1: also refresh the status cache so any newly-edited file in another
-            // tool surfaces in the FRG Version Control → Changes tab near-instantly on focus return.
+            FileLockSyncService.RequestFocusSync();
             _ = FRGVersionControl.Core.SvnStatusCache.RefreshAsync();
         }
 
@@ -138,7 +134,6 @@ namespace FRGVersionControl.Services
         {
             Debug.Log("[FRGVersionControl] Auto-refreshing locks after SVN WC state change...");
             FileLockSyncService.SyncNow();
-            FileLockSyncService.ResetTimer();
         }
 
         private static string GetWcDbPath()

@@ -346,6 +346,7 @@ namespace FRGVersionControl.Services
 
         private static void SaveHistory()
         {
+            s_CachedMergedHistory = null;
             try
             {
                 string json = JsonUtility.ToJson(s_History, true);

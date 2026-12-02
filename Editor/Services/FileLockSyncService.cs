@@ -6,14 +6,19 @@ using FRGVersionControl.Core.OverrideMode;
 namespace FRGVersionControl.Services
 {
     /// <summary>
-    /// Background service for periodic lock synchronization
+    /// Keeps the lock cache, the status cache and the Ignore-on-Commit checks current without
+    /// blocking the editor: every trigger (5-minute timer, working-copy change, focus return, the
+    /// Refresh button) starts a background refresh; the reconciler runs on the main thread when
+    /// a refresh lands. Focus returns are throttled to one refresh per window plus one trailing run.
     /// </summary>
     [InitializeOnLoad]
     public static class FileLockSyncService
     {
-        private const float SYNC_INTERVAL_SECONDS = 5 * 60; // 5 minutes
+        private const float SYNC_INTERVAL_SECONDS = 5 * 60;
         private static double s_LastSyncTime = 0;
         private static bool s_IsEnabled = true;
+        private static readonly FocusSyncThrottle s_FocusThrottle = new FocusSyncThrottle();
+        private static bool s_ReconcilerSubscribed;
 
         static FileLockSyncService()
         {
@@ -23,71 +28,59 @@ namespace FRGVersionControl.Services
             Debug.Log("[FRGVersionControl] Background sync service started (5-minute interval)");
         }
 
+        private static bool CanSync => s_IsEnabled && FileLockManager.AutoLockEnabled && FileLockManager.Instance.IsInitialized;
+
         private static void OnEditorUpdate()
         {
-            if (!s_IsEnabled || !FileLockManager.AutoLockEnabled || !FileLockManager.Instance.IsInitialized)
+            if (!CanSync)
             {
-                s_LastSyncTime = double.NegativeInfinity; // ensure elapsed >= interval on next re-enable check
+                s_LastSyncTime = double.NegativeInfinity;
                 return;
             }
+            EnsureReconcilerSubscribed();
 
-            double currentTime = EditorApplication.timeSinceStartup;
-            double elapsed = currentTime - s_LastSyncTime;
-
-            if (elapsed >= SYNC_INTERVAL_SECONDS)
+            double now = EditorApplication.timeSinceStartup;
+            if (s_FocusThrottle.Tick(now))
             {
-                s_LastSyncTime = currentTime;
-                SyncLocks();
+                StartSync("focus (trailing)");
+                return;
+            }
+            if (now - s_LastSyncTime >= SYNC_INTERVAL_SECONDS)
+            {
+                StartSync("timer");
             }
         }
 
-        private static void SyncLocks()
+        private static void StartSync(string trigger)
         {
-            Debug.Log("[FRGVersionControl] Background sync: Refreshing lock cache + status cache...");
-
-            bool success = FileLockManager.Instance.RefreshLockCache(out bool skippedBusy);
-
-            if (success)
-            {
-                Debug.Log("[FRGVersionControl] Background sync: Complete");
-            }
-            else if (skippedBusy)
-            {
-                Debug.Log("[FRGVersionControl] Background sync: skipped — an SVN operation (e.g. commit) is in progress; prior cache kept");
-            }
-            else
-            {
-                Debug.LogWarning("[FRGVersionControl] Background sync: Failed (network issue?)");
-            }
-
-            // Phase 4 Step 1: refresh the status cache in the same cycle. Fire-and-forget;
-            // SnapshotUpdated event fires on main thread when complete and any subscribed
-            // panels (e.g. FileLockPendingChangesWindow) repaint themselves.
-            _ = FRGVersionControl.Core.SvnStatusCache.RefreshAsync();
-
-            // Phase 2 Step D: FileLockAutoUnlockService deleted — SVN auto-releases on commit
-            // by default (Phase 1 finding 3cf9e40b48fa), making the auto-unlock-via-Git-push
-            // detection pattern moot.
-
-            // Phase 2 Step E: OverrideReconciler ported to SVN (Mode A via outOfDate flag,
-            // Mode B via StatusUpstreamAll lock map; F/G/H dropped as plan §5.4 specifies).
-            FRGVersionControl.Core.OverrideMode.FileLockOverrideManager.Instance.RefreshFromCore();
-            FRGVersionControl.Core.OverrideMode.OverrideReconciler.CheckModeB_LockReleasedUpstream();
-            FRGVersionControl.Core.OverrideMode.OverrideReconciler.RunOnce();
+            s_LastSyncTime = EditorApplication.timeSinceStartup;
+            EnsureReconcilerSubscribed();
+            Debug.Log($"[FRGVersionControl] Background sync ({trigger}): refreshing lock cache + status cache");
+            FileLockManager.Instance.RequestBackgroundRefresh();
+            _ = SvnStatusCache.RefreshAsync();
         }
 
-        /// <summary>
-        /// Manually trigger sync (for UI refresh button)
-        /// </summary>
+        private static void EnsureReconcilerSubscribed()
+        {
+            if (s_ReconcilerSubscribed) return;
+            FileLockManager.Instance.LockCacheRefreshed += OverrideReconciler.Reconcile;
+            s_ReconcilerSubscribed = true;
+        }
+
+        /// <summary>Focus returned to Unity: refresh now, or once at the end of the throttle window.</summary>
+        public static void RequestFocusSync()
+        {
+            if (!CanSync) return;
+            if (s_FocusThrottle.OnFocusGained(EditorApplication.timeSinceStartup)) StartSync("focus");
+        }
+
+        /// <summary>Refresh now in the background (Refresh button, working-copy change). Not throttled.</summary>
         public static void SyncNow()
         {
-            SyncLocks();
-            s_LastSyncTime = EditorApplication.timeSinceStartup;
+            if (!FileLockManager.Instance.IsInitialized) return;
+            StartSync("requested");
         }
 
-        /// <summary>
-        /// Reset the sync timer (called after auto-refresh from git detection)
-        /// </summary>
         public static void ResetTimer()
         {
             s_LastSyncTime = EditorApplication.timeSinceStartup;

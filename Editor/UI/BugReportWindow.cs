@@ -9,6 +9,7 @@ using FRGVersionControl.Core.BugReports;
 using FRGVersionControl.Core.Svn;
 using FRGVersionControl.Services;
 using FRGVersionControl.Tools;
+using FRGVersionControl.UI.Dialogs;
 
 namespace FRGVersionControl.UI
 {
@@ -269,7 +270,7 @@ namespace FRGVersionControl.UI
         private void Back()
         {
             if (this == null) return;
-            if (m_Edited && !EditorUtility.DisplayDialog("Report a Bug", "Discard your edits to the report?", "Discard", "Keep Editing")) return;
+            if (m_Edited && !FrgDialogs.Confirm("bugReport.discardEdits", "Report a Bug", "Discard your edits to the report?", "Discard", "Keep Editing")) return;
             m_Page = Page.Describe;
             m_Notice = "";
             m_Scroll = Vector2.zero;

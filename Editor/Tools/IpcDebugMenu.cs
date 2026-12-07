@@ -3,6 +3,8 @@ using FRGVersionControl.Core;
 using FRGVersionControl.Core.Abstractions;
 using FRGVersionControl.Core.IpcClient;
 using FRGVersionControl.Hooks;
+using FRGVersionControl.Core.Dialogs;
+using FRGVersionControl.UI.Dialogs;
 using UnityEditor;
 using UnityEngine;
 
@@ -24,14 +26,14 @@ namespace FRGVersionControl.Tools
 
             if (!client.IsAvailable)
             {
-                EditorUtility.DisplayDialog(
+                FrgDialogs.Notice(NoticeSeverity.Error, "debug.coreMissing",
                     "svn-core.exe missing",
                     "svn-core.exe was not found inside the FRG Version Control package.\n\n" +
                     "If you installed via UPM, reinstall the package — the binary ships inside " +
                     "`Editor/SvnCore~/`.\n\n" +
                     "If you're developing the toolset itself, run `Build-SvnCore.ps1` from the " +
                     "toolset repo root to publish the binary into that path.",
-                    "OK");
+                    logToConsole: false);
                 logger.Error("svn-core.exe missing — reinstall the package or run Build-SvnCore.ps1 in the toolset repo.");
                 return;
             }
@@ -44,17 +46,17 @@ namespace FRGVersionControl.Tools
                           " | svn.exe: " + result.svnVersion +
                           " | wire: v" + result.wireVersion;
                 logger.Info(msg);
-                EditorUtility.DisplayDialog("svn-core IPC OK", msg, "OK");
+                FrgDialogs.Notice(NoticeSeverity.Info, "debug.ipcOk", "svn-core IPC OK", msg, logToConsole: false);
             }
             catch (IpcOperationException ipcEx)
             {
                 logger.Error("svn-core returned error: " + ipcEx.Message);
-                EditorUtility.DisplayDialog("svn-core IPC error", ipcEx.Message, "OK");
+                FrgDialogs.Notice(NoticeSeverity.Error, "debug.ipcError", "svn-core IPC error", ipcEx.Message, logToConsole: false);
             }
             catch (Exception ex)
             {
                 logger.Error("svn-core IPC probe failed", ex);
-                EditorUtility.DisplayDialog("svn-core IPC failure", ex.Message, "OK");
+                FrgDialogs.Notice(NoticeSeverity.Error, "debug.ipcFailure", "svn-core IPC failure", ex.Message, logToConsole: false);
             }
         }
 
@@ -65,13 +67,12 @@ namespace FRGVersionControl.Tools
             var path = client.ResolveBinaryPath();
             if (string.IsNullOrEmpty(path))
             {
-                EditorUtility.DisplayDialog(
+                FrgDialogs.Notice(NoticeSeverity.Error, "debug.coreNotFound",
                     "svn-core.exe not found",
-                    "Run Build-SvnCore.ps1 from the repo root to publish the binary.",
-                    "OK");
+                    "Run Build-SvnCore.ps1 from the repo root to publish the binary.");
                 return;
             }
-            EditorUtility.DisplayDialog("svn-core binary path", path, "OK");
+            FrgDialogs.Notice(NoticeSeverity.Info, "debug.corePath", "svn-core binary path", path, logToConsole: false);
             Debug.Log("[FRGVersionControl.Ipc] svn-core binary: " + path);
         }
     }

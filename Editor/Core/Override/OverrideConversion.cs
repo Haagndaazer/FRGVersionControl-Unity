@@ -3,6 +3,7 @@ using UnityEditor;
 using UnityEngine;
 using FRGVersionControl.UI;
 using FRGVersionControl.Core.Svn;
+using FRGVersionControl.UI.Dialogs;
 
 namespace FRGVersionControl.Core.OverrideMode
 {
@@ -41,7 +42,8 @@ namespace FRGVersionControl.Core.OverrideMode
 
             // Confirm with the user (this command commits — make sure they want to)
             string fileName = Path.GetFileName(assetPath);
-            bool confirmed = EditorUtility.DisplayDialog(
+            bool confirmed = FrgDialogs.Confirm(
+                "override.convertToLock",
                 "Convert Ignore on Commit to Lock",
                 $"Convert your local edits to '{fileName}' into a real lock + commit?\n\n" +
                 "This will:\n" +

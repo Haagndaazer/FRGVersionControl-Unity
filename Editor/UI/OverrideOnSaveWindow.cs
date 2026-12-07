@@ -4,6 +4,7 @@ using System.Linq;
 using UnityEditor;
 using UnityEngine;
 using FRGVersionControl.Core;
+using FRGVersionControl.UI.Dialogs;
 
 namespace FRGVersionControl.UI
 {
@@ -14,14 +15,16 @@ namespace FRGVersionControl.UI
     /// as Ignore on Commit so the pending edit can be written. Cancel (or window-X)
     /// drops every locked file from the save (existing behavior, now visually obvious).
     ///
-    /// Caller pattern (from OnWillSaveAssets):
-    ///     var w = OverrideOnSaveWindow.Create(items);
-    ///     w.ShowModal();   // genuinely blocking — safe inside save hook
-    ///     if (!w.UserCancelled) { ... use w.SelectedPaths ... }
-    /// (Sample button label: "Save with Ignore on Commit".)
+    /// Shown through <see cref="FrgDialogs.ShowModalWindow"/>, so the Unity CLI sees it and can close it
+    /// with Cancel. Escape and the close box also give Cancel.
     /// </summary>
-    internal class OverrideOnSaveWindow : EditorWindow
+    internal class OverrideOnSaveWindow : EditorWindow, IFrgModalWindow
     {
+        internal const string Title = "Files Locked — Save Anyway? (uses Ignore on Commit)";
+        internal static readonly string[] Buttons = { "Save with Ignore on Commit", "Cancel" };
+        internal const int SaveButton = 0;
+        internal const int CancelButton = 1;
+
         public class Item
         {
             public string path;
@@ -37,6 +40,9 @@ namespace FRGVersionControl.UI
         private readonly ShiftClickRange m_Range = new ShiftClickRange(PathKey.Comparer);
         private int m_OtherSaveableCount;   // size of the rest of the save batch that's NOT blocked
 
+        public ModalSession Session { get; set; }
+        public int AnswerIndex => UserCancelled ? CancelButton : SaveButton;
+
         public static OverrideOnSaveWindow Create(
             IEnumerable<(string path, FileLock existingLock)> lockedByOther,
             int otherSaveableCount = 0)
@@ -51,6 +57,19 @@ namespace FRGVersionControl.UI
 
         private void OnGUI()
         {
+            if (Session != null && UserCancelled && Session.PollCloseRequest(titleContent.text))
+            {
+                CancelAndClose();
+                return;
+            }
+            var e = Event.current;
+            if (e.type == EventType.KeyDown && e.keyCode == KeyCode.Escape)
+            {
+                e.Use();
+                CancelAndClose();
+                return;
+            }
+
             string otherHint = m_OtherSaveableCount > 0
                 ? $" (The other {m_OtherSaveableCount} unblocked file(s) in this save will still be written.)"
                 : "";
@@ -85,9 +104,7 @@ namespace FRGVersionControl.UI
             GUILayout.FlexibleSpace();
             if (GUILayout.Button("Cancel", GUILayout.Width(110), GUILayout.Height(24)))
             {
-                SelectedPaths = new List<string>();
-                UserCancelled = true;
-                Close();
+                CancelAndClose();
             }
             using (new EditorGUI.DisabledScope(selectedCount == 0))
             {
@@ -101,6 +118,14 @@ namespace FRGVersionControl.UI
             }
             EditorGUILayout.EndHorizontal();
             GUILayout.Space(6);
+        }
+
+        private void CancelAndClose()
+        {
+            SelectedPaths = new List<string>();
+            UserCancelled = true;
+            Close();
+            GUIUtility.ExitGUI();
         }
 
         private void ApplyCheck(Item clicked, bool now, bool shift)

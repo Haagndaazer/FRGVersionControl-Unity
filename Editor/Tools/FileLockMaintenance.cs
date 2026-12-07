@@ -6,6 +6,8 @@ using UnityEngine;
 using FRGVersionControl.Core;
 using FRGVersionControl.Core.IpcClient;
 using FRGVersionControl.Core.Svn;
+using FRGVersionControl.Core.Dialogs;
+using FRGVersionControl.UI.Dialogs;
 
 namespace FRGVersionControl.Tools
 {
@@ -34,7 +36,8 @@ namespace FRGVersionControl.Tools
             long beforeBytes = await Task.Run(() => MeasurePristineBytes(wcRoot)).ConfigureAwait(true);
             bool nested = !string.Equals(wcRoot, projectRoot.Replace('\\', '/'), System.StringComparison.OrdinalIgnoreCase);
 
-            bool confirmed = EditorUtility.DisplayDialog(
+            bool confirmed = FrgDialogs.Confirm(
+                "maintenance.run",
                 "Run SVN Maintenance?",
                 "This will run `svn cleanup --vacuum-pristines` on the current working copy.\n\n" +
                 (nested ? $"The pristine store belongs to the whole checkout at {wcRoot}.\n\n" : "") +
@@ -62,13 +65,13 @@ namespace FRGVersionControl.Tools
                           $"Pristine: {FormatBytes(beforeBytes)} -> {FormatBytes(afterBytes)} " +
                           $"(freed {FormatBytes(freedBytes)})");
 
-                EditorUtility.DisplayDialog(
+                FrgDialogs.Notice(NoticeSeverity.Info, "maintenance.complete",
                     "Maintenance complete",
                     $"svn cleanup --vacuum-pristines finished.\n\n" +
                     $"Before: {FormatBytes(beforeBytes)}\n" +
                     $"After:  {FormatBytes(afterBytes)}\n" +
                     $"Freed:  {FormatBytes(freedBytes)}",
-                    "OK");
+                    logToConsole: false);
             }
             finally
             {

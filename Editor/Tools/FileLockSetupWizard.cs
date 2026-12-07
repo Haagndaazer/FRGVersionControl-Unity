@@ -9,6 +9,7 @@ using FRGVersionControl.Core.IpcClient;
 using FRGVersionControl.Core.Svn;
 using FRGVersionControl.Core.BugReports;
 using FRGVersionControl.UI;
+using FRGVersionControl.UI.Dialogs;
 
 namespace FRGVersionControl.Tools
 {
@@ -235,7 +236,7 @@ namespace FRGVersionControl.Tools
         private bool ConfirmAccountChange(string newUsername)
         {
             if (string.IsNullOrEmpty(m_CurrentUsername) || string.Equals(m_CurrentUsername, newUsername, StringComparison.Ordinal)) return true;
-            return EditorUtility.DisplayDialog("Switch SVN account?",
+            return FrgDialogs.Confirm("wizard.switchAccount", "Switch SVN account?",
                 $"This project is signed in as {m_CurrentUsername}. Signing in as {newUsername} makes Unity work as {newUsername}; " +
                 $"files locked by {m_CurrentUsername} stay locked by {m_CurrentUsername}.",
                 "Switch account", "Cancel");

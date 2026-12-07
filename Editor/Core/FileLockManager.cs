@@ -11,6 +11,8 @@ using FRGVersionControl.Core.Svn;
 using FRGVersionControl.Core.Abstractions;
 using FRGVersionControl.Core.IpcClient;
 using FRGVersionControl.Hooks;
+using FRGVersionControl.Core.Dialogs;
+using FRGVersionControl.UI.Dialogs;
 
 namespace FRGVersionControl.Core
 {
@@ -198,7 +200,8 @@ namespace FRGVersionControl.Core
                             FRGVersionControl.Tools.FileLockSetupWizard.ShowWizard();
                             return;
                         }
-                        bool openWizard = EditorUtility.DisplayDialog(
+                        bool openWizard = FrgDialogs.Confirm(
+                            "manager.signIn",
                             "FRG Version Control: Sign in to SVN",
                             "FRG Version Control needs you to sign in to SVN for this project before it can manage locks.\n\n" +
                             "Click \"Open Setup Wizard\" to sign in. If TortoiseSVN already knows your login, it is one click.\n\n" +
@@ -766,14 +769,17 @@ namespace FRGVersionControl.Core
 
                 if (hasChanges)
                 {
-                    int choice = EditorUtility.DisplayDialogComplex(
-                        "Unlock File with Changes",
-                        $"The file '{Path.GetFileName(assetPath)}' has uncommitted changes.\n\n" +
-                        "What would you like to do?",
-                        "Revert Changes",  // option 0
-                        "Cancel",          // option 1
-                        "Keep Changes"     // option 2
-                    );
+                    int choice = FrgDialogs.Decide(new DialogSpec
+                    {
+                        Site = "manager.unlockWithChanges",
+                        Title = "Unlock File with Changes",
+                        Message = $"The file '{Path.GetFileName(assetPath)}' has uncommitted changes.\n\n" +
+                                  "What would you like to do?",
+                        Buttons = new[] { "Revert Changes", "Cancel", "Keep Changes" },
+                        EnterButton = 1,
+                        SafeButton = 1,
+                        SafeOutcome = "Nothing was reverted or unlocked.",
+                    });
 
                     if (choice == 1)
                     {
@@ -1106,8 +1112,8 @@ namespace FRGVersionControl.Core
                 var changed = SvnCommandRunner.FilterChanged(filesToUnlock.Select(f => f.path).ToArray());
                 if (changed == null)
                 {
-                    EditorUtility.DisplayDialog("Unlock Files",
-                        "Could not read SVN status for the selection. Wait for the in-progress operation to finish, then retry.", "OK");
+                    FrgDialogs.Notice(NoticeSeverity.Warning, "manager.unlockStatusUnavailable", "Unlock Files",
+                        "Could not read SVN status for the selection. Wait for the in-progress operation to finish, then retry.");
                     foreach (var (path, _) in filesToUnlock) result.AddResult(path, false, "Unlock skipped: SVN status unavailable. Retry after the in-progress operation finishes.");
                     return result;
                 }
@@ -1132,14 +1138,17 @@ namespace FRGVersionControl.Core
                     fileList += $"\n  ... and {filesWithChanges.Count - 10} more";
                 }
 
-                int choice = EditorUtility.DisplayDialogComplex(
-                    "Unlock Files with Changes",
-                    $"{filesWithChanges.Count} file(s) have uncommitted changes:\n\n{fileList}\n\n" +
-                    "What would you like to do?",
-                    "Revert Changes",  // option 0
-                    "Cancel",          // option 1
-                    "Keep Changes"     // option 2
-                );
+                int choice = FrgDialogs.Decide(new DialogSpec
+                {
+                    Site = "manager.unlockFilesWithChanges",
+                    Title = "Unlock Files with Changes",
+                    Message = $"{filesWithChanges.Count} file(s) have uncommitted changes:\n\n{fileList}\n\n" +
+                              "What would you like to do?",
+                    Buttons = new[] { "Revert Changes", "Cancel", "Keep Changes" },
+                    EnterButton = 1,
+                    SafeButton = 1,
+                    SafeOutcome = "Nothing was reverted or unlocked.",
+                });
 
                 if (choice == 1)
                 {

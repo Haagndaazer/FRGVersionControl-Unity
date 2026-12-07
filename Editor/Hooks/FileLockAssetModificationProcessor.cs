@@ -4,8 +4,11 @@ using System.Linq;
 using UnityEditor;
 using UnityEngine;
 using FRGVersionControl.Core;
+using FRGVersionControl.Core.Dialogs;
 using FRGVersionControl.Core.OverrideMode;
+using FRGVersionControl.Core.SaveImpact;
 using FRGVersionControl.UI;
+using FRGVersionControl.UI.Dialogs;
 
 namespace FRGVersionControl.Hooks
 {
@@ -33,176 +36,104 @@ namespace FRGVersionControl.Hooks
             public string errorMessage;
             public FileLock existingLock;
             public bool canForceUnlock;
+            public bool newLock;
         }
 
         /// <summary>
-        /// Called before saving assets
+        /// Called before saving assets. Files in Ignore on Commit are saved without a lock. Files the save
+        /// would lock are checked first: a file whose save would change nothing, or only TextMeshPro's runtime
+        /// data, is left out of the save (no lock, still edited in memory). While Unity is closing, the quit
+        /// prompt's answer decides instead.
         /// </summary>
         static string[] OnWillSaveAssets(string[] paths)
         {
             if (!FileLockManager.Instance.IsInitialized)
             {
-                return paths; // Locking disabled, allow all saves
+                return paths;
             }
 
             if (!FileLockManager.AutoLockEnabled)
             {
-                return paths; // User has disabled auto-lock; manual locking still available
+                return paths;
             }
 
-            // Batch tools (test runners, asset processors, build pipelines) that bracket their
-            // work in FileLockSilenceService.RequestTemporaryDisable() suspend the whole pipeline,
-            // mirroring OnWillMoveAsset / OnPostprocessAllAssets — no auto-lock, no save dialogs.
             if (FRGVersionControl.Services.FileLockSilenceService.IsTemporarilyDisabled)
             {
                 return paths;
             }
 
-            // Categorize files first
-            var filesToLock = new List<string>();
-            var skippedFiles = new List<(string path, string reason)>();
-            var lockedByOther = new List<(string path, FileLock existingLock)>();
-            var alreadyLockedByMe = new List<string>();
-            
-            // First pass - categorize all files
+            if (QuitSaveFlow.Asking) return QuitSaveFlow.WhileAsking(paths);
+            var quitAnswer = QuitSaveFlow.Current;
+            if (quitAnswer != null) return QuitSaveFlow.ApplyToSave(paths, quitAnswer);
+
+            bool silenced = FRGVersionControl.Services.FileLockSilenceService.IsSilenced;
+            var results = new List<FileOperationResult>();
+            var toCheck = new List<string>();
+            var routes = new Dictionary<string, (SaveRoute route, FileLock existingLock)>(PathKey.Comparer);
+
             foreach (string path in paths)
             {
-                // .meta paths: lockable iff the SIDECAR ASSET is lockable. Previously skipped
-                // unconditionally; that left Inspector-only edits (texture compression, etc.)
-                // unlocked, hiding partial-state from coworkers. Asset and meta locks remain
-                // independent (pair-aware locking was explicitly abandoned).
-                bool isMeta = path.EndsWith(".meta", StringComparison.OrdinalIgnoreCase);
-                string lockabilityPath = isMeta
-                    ? path.Substring(0, path.Length - ".meta".Length)
-                    : path;
-
-                if (isMeta)
+                var route = SaveRouting.Route(path, out var existingLock, out var reason);
+                switch (route)
                 {
-                    // Sidecar guard: never auto-lock the .meta of an SVN conflict sidecar
-                    // (Foo.png.r39, Foo.png.mine, etc.) — these are transient and resolved
-                    // via `svn resolve`, not via the lock workflow.
-                    if (FRGVersionControl.Core.SvnStatusCache.IsSvnConflictSidecar(lockabilityPath))
-                    {
-                        skippedFiles.Add((path, "Conflict sidecar"));
-                        continue;
-                    }
-                }
-
-                // Skip non-lockable files (scripts, etc.). For .meta this checks the underlying
-                // asset's extension against the lockable-extensions set.
-                if (!IsLockableFile(lockabilityPath))
-                {
-                    skippedFiles.Add((path, isMeta ? ".meta of non-lockable asset" : "Non-lockable file type"));
-                    continue;
-                }
-
-                // First save fires before Unity writes the file: no path on disk yet, so svn
-                // status has no entry, IsFileUncommitted reports "committed", and the locker hits
-                // E155010. A path not yet on disk has no committed base to lock — skip silently
-                // (the AssetPostprocessor auto-add path versions it after the write).
-                string fullPath = System.IO.Path.IsPathRooted(path)
-                    ? path
-                    : System.IO.Path.Combine(FRGVersionControl.Core.Svn.SvnCommandRunner.ProjectRoot, path);
-                if (!System.IO.File.Exists(fullPath))
-                {
-                    Debug.Log($"[FRGVersionControl] Skipping new file not yet on disk (auto-lock): {path}");
-                    skippedFiles.Add((path, "New file (not yet written)"));
-                    continue;
-                }
-
-                // Skip uncommitted files silently (Untracked or Added — neither has a committed
-                // base, so `svn lock` fails E155010 on both). Applies to .meta paths too — a
-                // brand-new asset's .meta is handled by the AssetPostprocessor's auto-add path.
-                if (FRGVersionControl.Core.Svn.SvnCommandRunner.IsFileUncommitted(path))
-                {
-                    Debug.Log($"[FRGVersionControl] Skipping uncommitted file (auto-lock): {path}");
-                    skippedFiles.Add((path, "Uncommitted file"));
-                    continue;
-                }
-
-                // Check lock status
-                var existingLock = FileLockManager.Instance.GetFileLock(path);
-
-                if (existingLock == null)
-                {
-                    // File not locked - need to lock it
-                    filesToLock.Add(path);
-                }
-                else if (FileLockManager.Instance.IsLockedByOther(path))
-                {
-                    // Phase 2 Stage 3: ignore-on-commit files bypass the save-blocker.
-                    // The user explicitly set ignore-on-commit; the file is in the
-                    // ignore-on-commit changelist so it can't be accidentally committed,
-                    // but Unity's save itself is allowed to write to the working-tree file.
-                    if (FileLockOverrideManager.Instance.IsInOverrideMode(path))
-                    {
+                    case SaveRoute.IgnoreOnCommit:
                         Debug.Log($"[FRGVersionControl] Saving ignore-on-commit file: {path}");
-                        alreadyLockedByMe.Add(path);
-                    }
-                    else
-                    {
-                        // Locked by someone else
-                        lockedByOther.Add((path, existingLock));
-                    }
-                }
-                else
-                {
-                    // Locked by us - allow save
-                    alreadyLockedByMe.Add(path);
-                    Debug.Log($"[FRGVersionControl] Saving locked file: {path}");
+                        results.Add(new FileOperationResult { path = path, status = FileOperationResult.Status.AlreadyLockedByMe });
+                        break;
+                    case SaveRoute.NothingToLock:
+                        if (reason == SaveRouting.ReasonNewFile || reason == SaveRouting.ReasonUncommitted)
+                            Debug.Log($"[FRGVersionControl] Not locking on save ({reason}): {path}");
+                        results.Add(new FileOperationResult { path = path, status = FileOperationResult.Status.Skipped });
+                        break;
+                    case SaveRoute.LockedByMe:
+                        Debug.Log($"[FRGVersionControl] Saving locked file: {path}");
+                        results.Add(new FileOperationResult { path = path, status = FileOperationResult.Status.AlreadyLockedByMe });
+                        break;
+                    default:
+                        routes[path] = (route, existingLock);
+                        toCheck.Add(path);
+                        break;
                 }
             }
 
-            // Build results list
-            List<FileOperationResult> results = new List<FileOperationResult>();
-            
-            // Add skipped files
-            foreach (var (path, reason) in skippedFiles)
+            var check = silenced || toCheck.Count == 0 ? null : SaveImpactGate.Check(toCheck, "Saving");
+            var filesToLock = new List<string>();
+            var lockedByOther = new List<(string path, FileLock existingLock)>();
+            foreach (var path in toCheck)
             {
-                results.Add(new FileOperationResult { path = path, status = FileOperationResult.Status.Skipped });
-            }
-            
-            // Add already locked files
-            foreach (var path in alreadyLockedByMe)
-            {
-                results.Add(new FileOperationResult
+                if (check != null && check.LeavesOut(path))
                 {
-                    path = path,
-                    status = FileOperationResult.Status.AlreadyLockedByMe
-                });
+                    if (check.RuntimeDataOnly.Contains(path)) SaveImpactGate.AnnounceRuntimeDataOnly(path);
+                    continue;
+                }
+                var (route, existingLock) = routes[path];
+                if (route == SaveRoute.LockedByOther) lockedByOther.Add((path, existingLock));
+                else filesToLock.Add(path);
             }
-            
-            // Add locked by other files
+
             foreach (var (path, existingLock) in lockedByOther)
             {
                 bool isSameEmail = existingLock.owner == FileLockManager.Instance.UserName /* Phase 2 LFS: owner == username, not email */;
                 bool isAdmin = FileLockManager.Instance.IsUserAdmin();
-                bool canForceUnlock = isSameEmail && isAdmin;
-
                 results.Add(new FileOperationResult
                 {
                     path = path,
                     status = FileOperationResult.Status.LockedByOther,
                     existingLock = existingLock,
-                    canForceUnlock = canForceUnlock
+                    canForceUnlock = isSameEmail && isAdmin
                 });
             }
 
             if (lockedByOther.Count > 0) FileLockManager.Instance.RequestBackgroundRefresh();
 
-            // Now handle files that need to be locked
             if (filesToLock.Count > 0)
             {
+                // skipLockableCheck: routing already checked lockability (against the asset path for
+                // .meta entries); without it the manager would re-check the raw .meta extension and drop them.
                 if (filesToLock.Count >= 2)
                 {
-                    // Use batch locking for multiple files. Pass skipLockableCheck=true because
-                    // the meta-aware gate above already verified lockability (against the asset
-                    // path for .meta entries); without the flag the manager would re-check the
-                    // raw `.meta` extension and silently drop those paths.
                     Debug.Log($"[FRGVersionControl] Batch auto-locking {filesToLock.Count} files...");
                     var batchResult = FileLockManager.Instance.BatchLockFiles(filesToLock, skipLockableCheck: true);
-                    
-                    // Convert batch results to FileOperationResult format
                     foreach (var fileResult in batchResult.results)
                     {
                         if (fileResult.success)
@@ -211,7 +142,8 @@ namespace FRGVersionControl.Hooks
                             results.Add(new FileOperationResult
                             {
                                 path = fileResult.path,
-                                status = FileOperationResult.Status.Success
+                                status = FileOperationResult.Status.Success,
+                                newLock = string.IsNullOrEmpty(fileResult.errorMessage)
                             });
                         }
                         else
@@ -229,20 +161,12 @@ namespace FRGVersionControl.Hooks
                 }
                 else
                 {
-                    // Single file - use regular lock method. skipLockableCheck=true mirrors the
-                    // batch path's rationale: meta paths have been verified lockable via the
-                    // underlying asset already.
                     string path = filesToLock[0];
                     bool success = FileLockManager.Instance.LockFile(path, out string errorMessage, skipLockableCheck: true);
-
                     if (success)
                     {
                         Debug.Log($"[FRGVersionControl] Auto-locked: {path}");
-                        results.Add(new FileOperationResult
-                        {
-                            path = path,
-                            status = FileOperationResult.Status.Success
-                        });
+                        results.Add(new FileOperationResult { path = path, status = FileOperationResult.Status.Success, newLock = true });
                     }
                     else
                     {
@@ -257,65 +181,25 @@ namespace FRGVersionControl.Hooks
                 }
             }
 
-            // Now show batched dialog and handle results
-            return HandleBatchedResults(paths, results);
+            return HandleBatchedResults(results, silenced);
         }
 
         /// <summary>
-        /// Handles batched results from multiple file operations and shows appropriate dialogs
+        /// Asks about files that couldn't be locked and returns the paths to save.
         /// </summary>
-        private static string[] HandleBatchedResults(string[] originalPaths, List<FileOperationResult> results)
+        private static string[] HandleBatchedResults(List<FileOperationResult> results, bool silenced)
         {
-            // Categorize results
-            var successResults = new List<FileOperationResult>();
-            var failedResults = new List<FileOperationResult>();
-            var lockedByOtherResults = new List<FileOperationResult>();
-            var alreadyLockedResults = new List<FileOperationResult>();
+            var successResults = results.Where(r => r.status == FileOperationResult.Status.Success).ToList();
+            var failedResults = results.Where(r => r.status == FileOperationResult.Status.FailedToLock).ToList();
+            var lockedByOtherResults = results.Where(r => r.status == FileOperationResult.Status.LockedByOther).ToList();
 
-            foreach (var result in results)
-            {
-                switch (result.status)
-                {
-                    case FileOperationResult.Status.Success:
-                        successResults.Add(result);
-                        break;
-                    case FileOperationResult.Status.FailedToLock:
-                        failedResults.Add(result);
-                        break;
-                    case FileOperationResult.Status.LockedByOther:
-                        lockedByOtherResults.Add(result);
-                        break;
-                    case FileOperationResult.Status.AlreadyLockedByMe:
-                        alreadyLockedResults.Add(result);
-                        break;
-                    // Skipped files don't need to be shown
-                }
-            }
-
-            // Build list of saveable paths (start with valid files)
             var saveablePaths = new List<string>();
-
-            // Add successfully locked files
             saveablePaths.AddRange(successResults.Select(r => r.path));
-
-            // Add already locked by me files
-            saveablePaths.AddRange(alreadyLockedResults.Select(r => r.path));
-
-            // Add skipped files (meta, non-lockable, untracked)
+            saveablePaths.AddRange(results.Where(r => r.status == FileOperationResult.Status.AlreadyLockedByMe).Select(r => r.path));
             saveablePaths.AddRange(results.Where(r => r.status == FileOperationResult.Status.Skipped).Select(r => r.path));
 
-            // Silence (opt-in): a batch tool bracketing its run in RequestSilence() wants no
-            // on-save prompts. Locks are still attempted above; here we suppress every dialog,
-            // let the save proceed (never silently drop work — the commit-time needs-lock gate
-            // still protects the repo), and log what happened. No destructive SVN action is
-            // taken on the user's behalf (no override set, no force-unlock).
-            bool silenced = FRGVersionControl.Services.FileLockSilenceService.IsSilenced;
-
-            // Handle locked-by-other files. The new dialog (OverrideOnSaveWindow) returns the
-            // set of paths the user opted to set ignore-on-commit on; any path that SetIgnoreOnCommit
-            // accepted joins the saveable list so the override-mode bypass at OnWillSaveAssets
-            // line ~115 lets the actual save go through. Use BuildSaveableListAfterOverride for
-            // defensive dedup (case-insensitive — Windows path matching).
+            // Silenced: a batch tool asked for no prompts. The save goes ahead and is logged; the commit-time
+            // needs-lock check still protects the repository. Nothing destructive is done on the user's behalf.
             if (lockedByOtherResults.Count > 0)
             {
                 if (silenced)
@@ -331,28 +215,29 @@ namespace FRGVersionControl.Hooks
                 }
             }
 
-            // Handle failed locks (let user choose to save anyway or skip)
             if (failedResults.Count > 0)
             {
-                bool userChooseSaveAnyway = silenced || !HandleFailedLocksDialog(failedResults, saveablePaths.Count);
+                bool saveAnyway = silenced || !HandleFailedLocksDialog(failedResults, saveablePaths.Count);
                 if (silenced)
                 {
                     foreach (var r in failedResults)
                         Debug.LogWarning($"[FRGVersionControl] Auto-lock failed, saving unlocked (prompts silenced): {DisplayPath(r.path)} - {r.errorMessage}");
                 }
-                if (userChooseSaveAnyway)
+                if (saveAnyway)
                 {
-                    // "Save Anyway" (or silenced) - add failed files to saveable list
                     saveablePaths.AddRange(failedResults.Select(r => r.path));
                 }
-                // Otherwise skip these files
+                else
+                {
+                    Debug.LogWarning($"[FRGVersionControl] Didn't save {failedResults.Count} file(s) that couldn't be locked: " +
+                                     string.Join(", ", failedResults.Select(r => DisplayPath(r.path))) + ". They are still edited in memory; lock them, then save again.");
+                }
             }
 
-            // Show success summary (only if there are successful locks and we saved something).
-            // Suppressed when silenced — it is a dialog too.
-            if (!silenced && successResults.Count > 0 && saveablePaths.Count > 0)
+            var newLocks = successResults.Where(r => r.newLock).ToList();
+            if (!silenced && !FrgDialogs.IsQuitting && newLocks.Count > 0 && saveablePaths.Count > 0)
             {
-                ShowSuccessSummary(successResults);
+                ShowSuccessSummary(newLocks);
             }
 
             FileLockProjectWindowOverlay.ScheduleRefreshGlobalSvnStatusCache();
@@ -361,24 +246,30 @@ namespace FRGVersionControl.Hooks
         }
 
         /// <summary>
-        /// Surfaces the OverrideOnSaveWindow for files locked by other users. The user picks
-        /// which paths to set ignore-on-commit on; for each selected path that SetIgnoreOnCommit accepts,
-        /// the path is returned to be re-added to the saveable list (the override-mode bypass
-        /// at line ~115 lets the actual save go through).
-        ///
-        /// Force Unlock (admin/same-email-different-machine) is NOT surfaced here — it remains
-        /// available via FRG Version Control → Version Control Panel → Locks tab + the Project context menu.
+        /// Surfaces the OverrideOnSaveWindow for files locked by other users. The user picks which paths to
+        /// put into Ignore on Commit; each path SetIgnoreOnCommit accepts is returned to be saved.
+        /// Force Unlock stays in the Version Control window's Locks tab and the Project context menu.
         /// </summary>
         private static List<string> HandleLockedByOtherDialog(List<FileOperationResult> lockedResults, int saveableFileCount)
         {
             var window = OverrideOnSaveWindow.Create(
                 lockedResults.Select(r => (r.path, r.existingLock)),
                 otherSaveableCount: saveableFileCount);
-            window.titleContent = new GUIContent("Files Locked — Save Anyway? (uses Ignore on Commit)");
+            window.titleContent = new GUIContent(OverrideOnSaveWindow.Title);
             window.minSize = new Vector2(600, 320);
-            window.ShowModal();   // blocks OnWillSaveAssets until user clicks Cancel / Save with Ignore on Commit / closes
+            int answer = FrgDialogs.ShowModalWindow(window, new DialogSpec
+            {
+                Site = "saveHook.ignoreOnCommitPicker",
+                Title = OverrideOnSaveWindow.Title,
+                Message = "These files are locked by other users: " + string.Join(", ", lockedResults.Select(r => DisplayPath(r.path))) +
+                          ". Pick the ones to save into Ignore on Commit, or cancel to leave them unsaved.",
+                Buttons = OverrideOnSaveWindow.Buttons,
+                EnterButton = -1,
+                SafeButton = 1,
+                SafeOutcome = "The files locked by other users weren't saved. They are still edited in memory.",
+            });
 
-            if (window.UserCancelled || window.SelectedPaths.Count == 0)
+            if (answer != OverrideOnSaveWindow.SaveButton || window == null || window.SelectedPaths.Count == 0)
             {
                 return new List<string>();
             }
@@ -401,20 +292,17 @@ namespace FRGVersionControl.Hooks
             if (failures.Count > 0)
             {
                 var msg = string.Join("\n", failures.Select(f => $"• {DisplayPath(f.path)} — {f.err}"));
-                Debug.LogError($"[FRGVersionControl] Save-with-ignore-on-commit failed for {failures.Count} file(s). " +
-                               $"Open FRG Version Control → Version Control Panel → Changes to inspect state.\n{msg}");
-                EditorUtility.DisplayDialog("Set Ignore on Commit Failed",
-                    $"Could not set ignore-on-commit on {failures.Count} file(s). These files were not saved.\n\n{msg}\n\n" +
-                    "Open FRG Version Control → Version Control Panel → Changes to inspect state.",
-                    "OK");
+                Later(() => FrgDialogs.Notice(NoticeSeverity.Error, "saveHook.ignoreOnCommitFailed", "Set Ignore on Commit Failed",
+                    $"Could not set Ignore on Commit on {failures.Count} file(s), so they weren't saved:\n\n{msg}\n\n" +
+                    "Open FRG Version Control → Version Control Panel → Changes to inspect them."));
             }
 
             return overridden;
         }
 
         /// <summary>
-        /// Shows dialog for files that failed to lock
-        /// Returns true if user wants to cancel (skip these files), false if user wants to save anyway
+        /// Asks what to do with files that couldn't be locked. Returns true to skip them (Enter, Escape, the
+        /// close box and the Unity CLI all skip), false to save them without a lock (click only).
         /// </summary>
         private static bool HandleFailedLocksDialog(List<FileOperationResult> failedResults, int saveableFileCount)
         {
@@ -425,14 +313,12 @@ namespace FRGVersionControl.Hooks
 
             if (failedResults.Count == 1)
             {
-                // Single file - show detailed message
                 var result = failedResults[0];
                 message = $"Could not lock the file:\n\n{DisplayPath(result.path)}\n\n{result.errorMessage}\n\n" +
                          $"Skip this file or save anyway? (Save anyway is not recommended){saveableInfo}";
             }
             else
             {
-                // Multiple files - show summary
                 var fileList = new System.Text.StringBuilder();
                 fileList.AppendLine($"Failed to lock {failedResults.Count} file(s):\n");
 
@@ -449,53 +335,61 @@ namespace FRGVersionControl.Hooks
                 message = fileList.ToString();
             }
 
-            bool proceed = EditorUtility.DisplayDialog(
-                "Lock Failed",
-                message,
-                "Skip These Files",
-                "Save Anyway"
-            );
+            int answer = FrgDialogs.Decide(new DialogSpec
+            {
+                Site = "saveHook.lockFailed",
+                Title = "Lock Failed",
+                Message = message,
+                Buttons = new[] { "Skip These Files", "Save Anyway" },
+                EnterButton = 0,
+                SafeButton = 0,
+                SafeOutcome = "The files that couldn't be locked weren't saved. The edits are still unsaved in memory; save again after locking.",
+            });
 
-            return proceed; // true = Skip (Cancel), false = Save Anyway
+            return answer == 0;
         }
 
         /// <summary>
-        /// Shows success summary for successfully locked files
+        /// An info notice listing the files this save locked, when it locked two or more.
         /// </summary>
         private static void ShowSuccessSummary(List<FileOperationResult> successResults)
         {
-            // Only show dialog if there are multiple files (single file auto-lock is not worth interrupting)
             if (successResults.Count <= 1)
             {
-                return; // Silent success for single file
+                return;
             }
 
             string message;
 
             if (successResults.Count <= 5)
             {
-                // Show individual files if there aren't too many
                 var fileList = new System.Text.StringBuilder();
-                fileList.AppendLine($"Successfully locked {successResults.Count} file(s):\n");
-
+                fileList.AppendLine($"Locked {successResults.Count} files so this save could go ahead:");
                 foreach (var result in successResults)
                 {
                     fileList.AppendLine($"• {System.IO.Path.GetFileName(DisplayPath(result.path))}");
                 }
 
-                message = fileList.ToString();
+                message = fileList.ToString().TrimEnd();
             }
             else
             {
-                // Just show count for many files
-                message = $"Successfully locked {successResults.Count} files.\n\nYou can now continue editing.";
+                message = $"Locked {successResults.Count} files so this save could go ahead. You can keep editing them.";
             }
 
-            EditorUtility.DisplayDialog(
-                "Files Locked",
-                message,
-                "OK"
-            );
+            Later(() => FrgDialogs.Notice(NoticeSeverity.Info, "saveHook.filesLocked", "Files Locked", message));
+        }
+
+        /// <summary>Runs a notice from a save, move or delete hook on the next editor tick, so the hook
+        /// never opens a window mid-save. While Unity closes, or in batch mode, it runs at once.</summary>
+        private static void Later(Action show)
+        {
+            if (FrgDialogs.IsQuitting || FrgDialogs.IsBatch)
+            {
+                show();
+                return;
+            }
+            EditorApplication.delayCall += () => show();
         }
 
         /// <summary>
@@ -526,13 +420,11 @@ namespace FRGVersionControl.Hooks
                 var sourceStatus = FRGVersionControl.Core.SvnStatusCache.Get(sourcePath);
                 if (sourceStatus == FRGVersionControl.Core.Svn.SvnFileStatus.Conflict)
                 {
-                    EditorUtility.DisplayDialog("⚠️ Cannot Move — File In Conflict",
+                    Later(() => FrgDialogs.Notice(NoticeSeverity.Warning, "moveHook.conflicted", "Cannot Move — File In Conflict",
                         $"Cannot rename/move this file:\n\n  {sourcePath}\n\n" +
                         "This file is currently in a conflicted state (post-update merge conflict). " +
                         "Resolve the conflict first via FRG Version Control → Version Control Panel → Changes tab " +
-                        "(Take Mine / Take Theirs on the conflicted row), then retry the move.",
-                        "OK");
-                    Debug.LogWarning($"[FRGVersionControl] Blocked move of conflicted file: {sourcePath}");
+                        "(Take Mine / Take Theirs on the conflicted row), then retry the move."));
                     return AssetMoveResult.FailedMove;
                 }
 
@@ -559,8 +451,7 @@ namespace FRGVersionControl.Hooks
                           $"This file is locked by {fileLock.ownerName} ({fileLock.owner})\n" +
                           $"Machine: {fileLock.machineName}\nLocked: {timeAgo} ago\n\n" +
                           "Contact the owner to release the lock before renaming.";
-                    EditorUtility.DisplayDialog("⚠️ Cannot Rename - File Locked", message, "OK");
-                    Debug.LogWarning($"[FRGVersionControl] Blocked rename/move of file locked by {(isSameEmail ? "different machine" : "other user")}: {sourcePath}");
+                    Later(() => FrgDialogs.Notice(NoticeSeverity.Warning, "moveHook.lockedByOther", "Cannot Rename - File Locked", message));
                     return AssetMoveResult.FailedMove;
                 }
             }
@@ -654,12 +545,11 @@ namespace FRGVersionControl.Hooks
                 bool lockedByOther = fl != null && !FileLockManager.Instance.IsLockedByMe(assetPath);
                 if (lockedByOther)
                 {
-                    EditorUtility.DisplayDialog("⚠️ Cannot Delete — File Locked",
+                    string owner = fl.ownerName;
+                    Later(() => FrgDialogs.Notice(NoticeSeverity.Warning, "deleteHook.lockedByOther", "Cannot Delete — File Locked",
                         $"Cannot delete '{System.IO.Path.GetFileName(assetPath)}':\n\n" +
-                        $"This file is locked by {fl.ownerName}. Coordinate with them, " +
-                        "or wait for the lock to release.",
-                        "OK");
-                    Debug.LogWarning($"[FRGVersionControl] Blocked delete of locked-by-other file: {assetPath}");
+                        $"This file is locked by {owner}. Coordinate with them, " +
+                        "or wait for the lock to release."));
                     return AssetDeleteResult.FailedDelete;
                 }
             }
@@ -722,13 +612,12 @@ namespace FRGVersionControl.Hooks
                 bool locked = FileLockManager.Instance.LockFile(assetPath, out lockErr);
                 if (!locked)
                 {
-                    EditorUtility.DisplayDialog("⚠️ Cannot Delete — Lock Acquisition Failed",
+                    string detail = lockErr ?? "(no detail)";
+                    Later(() => FrgDialogs.Notice(NoticeSeverity.Error, "deleteHook.lockFailed", "Cannot Delete — Lock Acquisition Failed",
                         $"Could not acquire a lock on '{System.IO.Path.GetFileName(assetPath)}' " +
-                        $"before deleting:\n\n{lockErr ?? "(no detail)"}\n\n" +
+                        $"before deleting:\n\n{detail}\n\n" +
                         "Lockable files require a held lock for the delete to commit. " +
-                        "Check the Console for the full svn output.",
-                        "OK");
-                    Debug.LogError($"[FRGVersionControl] Auto-lock-on-delete failed for {assetPath}: {lockErr}");
+                        "Lock the file from the Project window's context menu, then delete it again."));
                     return AssetDeleteResult.FailedDelete;
                 }
                 Debug.Log($"[FRGVersionControl] Auto-acquired lock before deleting lockable file: {assetPath}");
@@ -761,12 +650,15 @@ namespace FRGVersionControl.Hooks
         private static void ShowRefusal(string verb, string assetPath, string reason)
         {
             var sentence = $"'{System.IO.Path.GetFileName(assetPath)}' was not {(verb == "move" ? "moved" : "deleted")}. {reason}";
-            Debug.LogWarning("[FRGVersionControl] " + sentence);
             double now = EditorApplication.timeSinceStartup;
             double last = SessionState.GetFloat(BusyRefusalShownKey, -100f);
-            if (now - last < 5.0) return;
+            if (now - last < 5.0)
+            {
+                Debug.LogWarning("[FRGVersionControl] " + sentence);
+                return;
+            }
             SessionState.SetFloat(BusyRefusalShownKey, (float)now);
-            EditorUtility.DisplayDialog("FRG Version Control", sentence, "OK");
+            Later(() => FrgDialogs.Notice(NoticeSeverity.Warning, "hook.moveOrDeleteRefused", "FRG Version Control", sentence));
         }
 
         /// <summary>What the delete hook does after the core has classified the path.</summary>
@@ -903,12 +795,13 @@ namespace FRGVersionControl.Hooks
             var status = FRGVersionControl.Core.SvnStatusCache.Get(destDir);
             if (status != FRGVersionControl.Core.Svn.SvnFileStatus.Untracked) return;
 
-            bool addNow = EditorUtility.DisplayDialog(
+            bool addNow = FrgDialogs.Confirm("moveHook.addUnversionedFolder",
                 "Add Unversioned Folder?",
                 $"The destination folder is not under SVN version control:\n\n  {destDir}\n\n" +
                 "If you proceed without adding it, the moved asset will fall OUTSIDE source control. " +
                 "Add the folder to SVN now (recommended)?",
-                "Add to SVN", "Skip");
+                "Add to SVN", "Skip",
+                "The folder wasn't added, so the moved asset is outside source control. Add it from the Changes tab.");
             if (!addNow) return;
 
             var r = FRGVersionControl.Core.Svn.SvnCommandRunner.Add(new[] { destDir });

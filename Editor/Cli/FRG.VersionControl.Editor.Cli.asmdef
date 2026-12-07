@@ -1,0 +1,32 @@
+{
+    "name": "FRG.VersionControl.Editor.Cli",
+    "rootNamespace": "FRGVersionControl.Cli",
+    "references": [
+        "FRG.VersionControl.Editor",
+        "Unity.Pipeline.Attributes"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [
+        "FRG_HAS_PIPELINE"
+    ],
+    "versionDefines": [
+        {
+            "name": "com.unity.pipeline",
+            "expression": "[0.10.0-exp.1,2.0.0)",
+            "define": "FRG_HAS_PIPELINE"
+        },
+        {
+            "name": "com.unity.pipeline",
+            "expression": "[1.0.0-pre.1,2.0.0)",
+            "define": "FRG_PIPELINE_HAS_EFFECT"
+        }
+    ],
+    "noEngineReferences": false
+}

@@ -7,6 +7,7 @@ using UnityEngine;
 using FRGVersionControl.Core;
 using FRGVersionControl.Core.OverrideMode;
 using FRGVersionControl.Core.Svn;
+using FRGVersionControl.UI.Dialogs;
 
 namespace FRGVersionControl.UI
 {
@@ -56,7 +57,7 @@ namespace FRGVersionControl.UI
         private void Init(string path)
         {
             if (m_Model != null && m_Model.Loaded && m_Model.HasPendingChanges && path != m_Path &&
-                !EditorUtility.DisplayDialog("Discard unapplied changes?",
+                !FrgDialogs.Confirm("properties.discardOnOpen", "Discard unapplied changes?",
                     $"You have unapplied property changes on {Path.GetFileName(m_Path)}. Open {Path.GetFileName(path)} and discard them?",
                     "Discard", "Keep editing"))
             {
@@ -213,11 +214,18 @@ namespace FRGVersionControl.UI
                 if (GUILayout.Button(new GUIContent("Reload", "Re-read the SVN properties from the working copy"),
                                      GUILayout.Width(100), GUILayout.Height(28)))
                 {
-                    if (!pending || EditorUtility.DisplayDialog("Discard unapplied changes?",
-                            "Reloading discards the property changes you have not applied yet.", "Discard", "Keep editing"))
+                    FrgDialogs.AfterDraw(this, "properties.reload", () =>
                     {
-                        Reload("Reloaded.");
-                    }
+                        if (m_Busy) return;
+                        var current = m_Model;
+                        bool stillPending = current != null && current.Loaded && current.Path == m_Path && current.HasPendingChanges;
+                        if (!stillPending || FrgDialogs.Confirm("properties.discardOnReload", "Discard unapplied changes?",
+                                "Reloading discards the property changes you have not applied yet.", "Discard", "Keep editing"))
+                        {
+                            Reload("Reloaded.");
+                        }
+                        Repaint();
+                    });
                 }
             }
             using (new EditorGUI.DisabledScope(!pending))

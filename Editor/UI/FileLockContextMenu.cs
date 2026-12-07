@@ -4,6 +4,8 @@ using UnityEditor;
 using UnityEngine;
 using FRGVersionControl.Core;
 using FRGVersionControl.Core.OverrideMode;
+using FRGVersionControl.Core.Dialogs;
+using FRGVersionControl.UI.Dialogs;
 
 namespace FRGVersionControl.UI
 {
@@ -139,12 +141,13 @@ namespace FRGVersionControl.UI
                     }
                     else
                     {
-                        EditorUtility.DisplayDialog(
+                        FrgDialogs.Notice(
+                            NoticeSeverity.Warning,
+                            "menu.cannotUnlockOtherMachine",
                             "Cannot Unlock",
                             $"File: {System.IO.Path.GetFileName(path)}\n\n" +
                             $"This file is locked by you on machine '{fileLock.machineName}'.\n\n" +
-                            "You can only unlock this file from that machine, or contact an admin for assistance.",
-                            "OK");
+                            "You can only unlock this file from that machine, or contact an admin for assistance.");
                     }
                 }
                 // If locked by different user and user is admin, show force unlock dialog
@@ -158,12 +161,13 @@ namespace FRGVersionControl.UI
                 // If locked by different user and user is NOT admin, show error
                 else
                 {
-                    EditorUtility.DisplayDialog(
+                    FrgDialogs.Notice(
+                        NoticeSeverity.Warning,
+                        "menu.cannotUnlockOtherUser",
                         "Cannot Unlock",
                         $"File: {System.IO.Path.GetFileName(path)}\n\n" +
                         $"This file is locked by {fileLock.ownerName} ({fileLock.owner}).\n\n" +
-                        "You can only unlock files that you have locked yourself.",
-                        "OK");
+                        "You can only unlock files that you have locked yourself.");
                 }
             }
 
@@ -184,8 +188,8 @@ namespace FRGVersionControl.UI
             var filesToRevert = FRGVersionControl.Core.Svn.SvnCommandRunner.FilterChanged(selected.ToArray());
             if (filesToRevert == null)
             {
-                EditorUtility.DisplayDialog("Revert Files",
-                    "Could not read SVN status for the selection. Wait for the in-progress operation to finish, then retry.", "OK");
+                FrgDialogs.Notice(NoticeSeverity.Warning, "menu.revertStatusUnreadable", "Revert Files",
+                    "Could not read SVN status for the selection. Wait for the in-progress operation to finish, then retry.");
                 return;
             }
             if (filesToRevert.Count == 0)
@@ -200,7 +204,7 @@ namespace FRGVersionControl.UI
                            "This will discard all local changes and cannot be undone.\n\n" +
                            $"Files to revert:\n{fileList}";
 
-            bool confirmed = EditorUtility.DisplayDialog("Revert Files", message, "Revert", "Cancel");
+            bool confirmed = FrgDialogs.ConfirmDestructive("menu.revertFiles", "Revert Files", message, "Revert", "Cancel");
             if (!confirmed)
             {
                 Debug.Log("[FRGVersionControl] Revert cancelled by user.");
@@ -283,21 +287,20 @@ namespace FRGVersionControl.UI
 
             if (fileLock == null)
             {
-                EditorUtility.DisplayDialog("Not Locked", $"{path}\n\nThis file is not currently locked.", "OK");
+                FrgDialogs.Notice(NoticeSeverity.Info, "menu.notLocked", "Not Locked", $"{path}\n\nThis file is not currently locked.");
             }
             else
             {
                 var lockTime = fileLock.GetLockedAtTime();
                 var elapsed = System.DateTime.UtcNow - lockTime;
 
-                EditorUtility.DisplayDialog("Lock Info",
+                FrgDialogs.Notice(NoticeSeverity.Info, "menu.lockInfo", "Lock Info",
                     $"File: {path}\n\n" +
                     $"Owner: {fileLock.ownerName}\n" +
                     $"Email: {fileLock.owner}\n" +
                     $"Machine: {fileLock.machineName}\n" +
                     $"Locked: {elapsed.TotalHours:F1} hours ago\n" +
-                    $"Status: {(fileLock.IsStale() ? "STALE" : "Active")}",
-                    "OK");
+                    $"Status: {(fileLock.IsStale() ? "STALE" : "Active")}");
             }
         }
 
@@ -314,8 +317,8 @@ namespace FRGVersionControl.UI
                 string err;
                 if (!FileLockOverrideManager.Instance.SetIgnoreOnCommit(path, out err))
                 {
-                    EditorUtility.DisplayDialog("Set Ignore on Commit Failed",
-                        $"Could not set ignore-on-commit for '{System.IO.Path.GetFileName(path)}':\n\n{err}", "OK");
+                    FrgDialogs.Notice(NoticeSeverity.Error, "menu.setIgnoreOnCommitFailed", "Set Ignore on Commit Failed",
+                        $"Could not set ignore-on-commit for '{System.IO.Path.GetFileName(path)}':\n\n{err}");
                 }
             }
 
@@ -353,7 +356,8 @@ namespace FRGVersionControl.UI
 
                 if (!FileLockOverrideManager.Instance.IsInOverrideMode(path)) continue;
 
-                bool ok = EditorUtility.DisplayDialog(
+                bool ok = FrgDialogs.ConfirmDestructive(
+                    "menu.clearIgnoreOnCommit",
                     "Clear Ignore on Commit?",
                     $"Clear ignore-on-commit for '{System.IO.Path.GetFileName(path)}'?\n\n" +
                     "Local changes will be discarded and the file restored to the upstream version.",
@@ -363,8 +367,8 @@ namespace FRGVersionControl.UI
                 string err;
                 if (!FileLockOverrideManager.Instance.ClearIgnoreOnCommit(path, out err))
                 {
-                    EditorUtility.DisplayDialog("Clear Ignore on Commit Failed",
-                        $"Could not clear ignore-on-commit for '{System.IO.Path.GetFileName(path)}':\n\n{err}", "OK");
+                    FrgDialogs.Notice(NoticeSeverity.Error, "menu.clearIgnoreOnCommitFailed", "Clear Ignore on Commit Failed",
+                        $"Could not clear ignore-on-commit for '{System.IO.Path.GetFileName(path)}':\n\n{err}");
                 }
             }
 
@@ -405,9 +409,8 @@ namespace FRGVersionControl.UI
             string err;
             if (!OverrideConversion.ConvertIgnoreOnCommitToLock(path, out err) && !string.IsNullOrEmpty(err))
             {
-                EditorUtility.DisplayDialog("Convert to Lock Failed",
-                    $"Could not convert '{System.IO.Path.GetFileName(path)}' to a lock:\n\n{err}",
-                    "OK");
+                FrgDialogs.Notice(NoticeSeverity.Error, "menu.convertToLockFailed", "Convert to Lock Failed",
+                    $"Could not convert '{System.IO.Path.GetFileName(path)}' to a lock:\n\n{err}");
             }
             AssetDatabase.Refresh();
             FileLockProjectWindowOverlay.RepaintProjectWindow();
@@ -585,7 +588,7 @@ namespace FRGVersionControl.UI
 
             message += "Are you sure you want to force unlock this file?";
 
-            return EditorUtility.DisplayDialog("Force Unlock", message, "Yes, Force Unlock", "Cancel");
+            return FrgDialogs.ConfirmDestructive("menu.forceUnlock", "Force Unlock", message, "Yes, Force Unlock", "Cancel");
         }
 
         private static string FormatTimeAgo(System.TimeSpan elapsed)
@@ -623,7 +626,7 @@ namespace FRGVersionControl.UI
                 message += $"\n... and {failedResults.Count - 10} more files";
             }
 
-            EditorUtility.DisplayDialog("Lock Failed", message, "OK");
+            FrgDialogs.Notice(NoticeSeverity.Error, "menu.lockFailed", "Lock Failed", message);
         }
 
         // Helper method to show batch unlock error dialog
@@ -650,7 +653,7 @@ namespace FRGVersionControl.UI
                 message += $"\n... and {failedResults.Count - 10} more files";
             }
 
-            EditorUtility.DisplayDialog("Unlock Failed", message, "OK");
+            FrgDialogs.Notice(NoticeSeverity.Error, "menu.unlockFailed", "Unlock Failed", message);
         }
     }
 }

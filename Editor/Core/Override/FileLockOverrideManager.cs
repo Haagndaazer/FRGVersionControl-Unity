@@ -7,6 +7,8 @@ using UnityEngine;
 using FRGVersionControl.UI;
 using FRGVersionControl.Core.IpcClient;
 using FRGVersionControl.Core.Svn;
+using FRGVersionControl.Core.Dialogs;
+using FRGVersionControl.UI.Dialogs;
 
 namespace FRGVersionControl.Core.OverrideMode
 {
@@ -193,9 +195,57 @@ namespace FRGVersionControl.Core.OverrideMode
             }
 
             var existingLock = FileLockManager.Instance.GetFileLock(assetPath);
+            if (!Begin(assetPath, existingLock?.owner, existingLock?.lockId, out error, out _)) return false;
+            Debug.Log($"[FRGVersionControl.IgnoreOnCommit] SetIgnoreOnCommit: {assetPath}");
+            return true;
+        }
+
+        /// <summary>Lets a test make the quit entry point fail, to exercise the "couldn't save" paths.</summary>
+        internal static string QuitBeginFailureForTests;
+
+        /// <summary>
+        /// Puts a file Unity is saving while it closes into Ignore on Commit: a file whose lock failed after
+        /// "Lock and save, then quit", or a changed file Unity saves after the quit prompt. Unlike
+        /// <see cref="SetIgnoreOnCommit"/> it doesn't require someone else to hold the lock and doesn't
+        /// re-read locks from the server, so it works offline. The new list is published before it returns,
+        /// so the save that follows sees the file as being in Ignore on Commit.
+        /// </summary>
+        internal bool SetIgnoreOnCommitAtQuit(string assetPath, string lockHolder, string lockId, out string error)
+        {
+            error = null;
+            if (string.IsNullOrEmpty(assetPath))
+            {
+                error = "Path is null or empty";
+                return false;
+            }
+            if (QuitBeginFailureForTests != null)
+            {
+                error = QuitBeginFailureForTests;
+                return false;
+            }
+            if (!FileLockManager.Instance.IsInitialized)
+            {
+                error = "Version control isn't set up in this project yet. Open FRG Version Control → Setup Wizard.";
+                return false;
+            }
+            if (!EnsureLoaded(out error)) return false;
+            if (IsInOverrideMode(assetPath)) return true;
+            if (!Begin(assetPath, lockHolder, lockId, out error, out bool alreadyActive))
+            {
+                if (!alreadyActive) return false;
+                error = null;
+            }
+            Debug.Log($"[FRGVersionControl.IgnoreOnCommit] Saved into Ignore on Commit while Unity closed: {assetPath}");
+            return true;
+        }
+
+        private bool Begin(string assetPath, string lockHolder, string lockId, out string error, out bool alreadyActive)
+        {
+            error = null;
+            alreadyActive = false;
             var args = new StringBuilder("{\"paths\":[\"").Append(SvnCommandRunner.IpcEscape(assetPath)).Append("\"]");
-            if (!string.IsNullOrEmpty(existingLock?.owner)) args.Append(",\"lockHolder\":\"").Append(SvnCommandRunner.IpcEscape(existingLock.owner)).Append('"');
-            if (!string.IsNullOrEmpty(existingLock?.lockId)) args.Append(",\"lockId\":\"").Append(SvnCommandRunner.IpcEscape(existingLock.lockId)).Append('"');
+            if (!string.IsNullOrEmpty(lockHolder)) args.Append(",\"lockHolder\":\"").Append(SvnCommandRunner.IpcEscape(lockHolder)).Append('"');
+            if (!string.IsNullOrEmpty(lockId)) args.Append(",\"lockId\":\"").Append(SvnCommandRunner.IpcEscape(lockId)).Append('"');
             args.Append('}');
 
             var outcome = Invoke("override.begin", args.ToString());
@@ -212,12 +262,12 @@ namespace FRGVersionControl.Core.OverrideMode
             }
             if (body?.alreadyOverridden != null && body.alreadyOverridden.Any(p => PathKey.Same(p, assetPath)))
             {
+                alreadyActive = true;
                 error = $"Ignore on Commit is already active for '{assetPath}'";
                 return false;
             }
 
             FileLockProjectWindowOverlay.RepaintProjectWindow();
-            Debug.Log($"[FRGVersionControl.IgnoreOnCommit] SetIgnoreOnCommit: {assetPath}");
             return true;
         }
 
@@ -261,7 +311,7 @@ namespace FRGVersionControl.Core.OverrideMode
                 {
                     Debug.LogWarning($"[FRGVersionControl.IgnoreOnCommit] {w.message}. {w.defaultAction}");
                 }
-                EditorUtility.DisplayDialog("Override ended with a warning", text, "OK");
+                FrgDialogs.Notice(NoticeSeverity.Warning, "override.endedWithWarning", "Override ended with a warning", text, logToConsole: false);
             }
 
             AssetDatabase.Refresh();

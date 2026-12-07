@@ -6,6 +6,7 @@ using UnityEditor;
 using UnityEngine;
 using FRGVersionControl.Core.Svn;
 using FRGVersionControl.Services;
+using FRGVersionControl.UI.Dialogs;
 
 namespace FRGVersionControl.UI
 {
@@ -223,7 +224,7 @@ namespace FRGVersionControl.UI
             {
                 sb.Append($"\n{preSkipped.Count} other selected file(s) can't be restored here and will be skipped.");
             }
-            return EditorUtility.DisplayDialog("Restore file(s)", sb.ToString(), "Restore", "Cancel");
+            return FrgDialogs.Confirm("restore.confirm", "Restore file(s)", sb.ToString(), "Restore", "Cancel");
         }
 
         private static bool ConfirmOverwrite(List<Item> items)
@@ -237,7 +238,7 @@ namespace FRGVersionControl.UI
             for (int i = 0; i < shown; i++) sb.Append($"  {items[i].Label}\n");
             if (items.Count > NameCap) sb.Append($"  …and {items.Count - NameCap} more\n");
             sb.Append("\nRestore them too and back up your current version(s) next to the originals?");
-            return EditorUtility.DisplayDialog("Replace your current changes?", sb.ToString(),
+            return FrgDialogs.ConfirmDestructive("restore.confirmOverwrite", "Replace your current changes?", sb.ToString(),
                 "Restore and back up", "Cancel");
         }
 

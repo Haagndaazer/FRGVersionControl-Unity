@@ -11,12 +11,14 @@ using Debug = UnityEngine.Debug;
 using FRGVersionControl.Core;
 using FRGVersionControl.Core.BugReports;
 using FRGVersionControl.Core.Changelists;
+using FRGVersionControl.Core.Dialogs;
 using FRGVersionControl.Core.IpcClient;
 using FRGVersionControl.Core.OverrideMode;
 using FRGVersionControl.Core.Shelves;
 using FRGVersionControl.Core.Svn;
 using FRGVersionControl.Services;
 using FRGVersionControl.Tools;
+using FRGVersionControl.UI.Dialogs;
 
 namespace FRGVersionControl.UI
 {
@@ -93,7 +95,8 @@ namespace FRGVersionControl.UI
         }
 
         // ----- Tab state (EditorPrefs across-session) -----
-        private enum Tab { Changes = 0, Locks = 1, History = 2 }
+        private enum Tab { Changes = 0, Locks = 1, History = 2, Notices = 3 }
+        private Vector2 m_NoticesScroll;
         private const string TAB_PREFS_KEY = "FrgVersionControl.ActiveTab";
         private Tab m_ActiveTab;
 
@@ -368,7 +371,8 @@ namespace FRGVersionControl.UI
                     string.Equals(r.changelist, name, StringComparison.Ordinal));
                 if (!stillEmpty) continue;
 
-                bool shouldDelete = EditorUtility.DisplayDialog(
+                bool shouldDelete = FrgDialogs.Confirm(
+                    "panel.deleteEmptyChangelist",
                     "Delete empty changelist?",
                     $"Changelist '{name}' has no remaining files after the commit. " +
                     "Delete the empty bucket, or keep it for ongoing work?",
@@ -652,7 +656,7 @@ namespace FRGVersionControl.UI
         private void OnGUI()
         {
             // Tab toolbar at top
-            int newTab = GUILayout.Toolbar((int)m_ActiveTab, new[] { "Changes", "Locks", "History" });
+            int newTab = GUILayout.Toolbar((int)m_ActiveTab, new[] { "Changes", "Locks", "History", "Notices" });
             if (newTab != (int)m_ActiveTab)
             {
                 m_ActiveTab = (Tab)newTab;
@@ -667,6 +671,7 @@ namespace FRGVersionControl.UI
 
             if (m_ActiveTab == Tab.Changes) DrawChangesTab();
             else if (m_ActiveTab == Tab.Locks) DrawLocksTab();
+            else if (m_ActiveTab == Tab.Notices) RecentNoticesView.Draw(ref m_NoticesScroll);
             else DrawHistoryTab();
 
             DrawCacheStatusBar(); // footer — visible on all tabs
@@ -738,13 +743,13 @@ namespace FRGVersionControl.UI
                                     "are surfaced before any file is overwritten."),
                                     EditorStyles.toolbarButton, GUILayout.Width(75)))
                             {
-                                _ = DoApplyShelfAsync(captured.name);
+                                FrgDialogs.AfterDraw(this, "restoreShelf:" + captured.name, () => { _ = DoApplyShelfAsync(captured.name); });
                             }
                             if (GUILayout.Button(new GUIContent("Delete",
                                     "Permanently remove this shelf. Cannot be undone."),
                                     EditorStyles.toolbarButton, GUILayout.Width(70)))
                             {
-                                DeleteShelfWithLockPrompt(captured);
+                                FrgDialogs.AfterDraw(this, "deleteShelf:" + captured.name, () => DeleteShelfWithLockPrompt(captured));
                             }
                         }
                     },
@@ -826,7 +831,8 @@ namespace FRGVersionControl.UI
             bool unlockToo = false;
             if (heldLockPaths.Count == 0)
             {
-                if (!EditorUtility.DisplayDialog(
+                if (!FrgDialogs.ConfirmDestructive(
+                        "panel.deleteShelf",
                         "Delete shelf",
                         $"Permanently delete shelf '{s.name}'? Cannot be undone.",
                         "Delete", "Cancel"))
@@ -834,21 +840,29 @@ namespace FRGVersionControl.UI
             }
             else
             {
-                int choice = EditorUtility.DisplayDialogComplex(
-                    "Delete shelf",
-                    $"Permanently delete shelf '{s.name}'?\n\n" +
-                    $"You currently hold SVN locks on {heldLockPaths.Count} of the shelved file(s). " +
-                    "Release those locks too, or keep them (e.g. if you'll re-shelve later)?",
-                    $"Delete + Release {heldLockPaths.Count} lock(s)",  // 0
-                    "Cancel",                                            // 1
-                    "Delete only");                                      // 2
+                int choice = FrgDialogs.Decide(new DialogSpec
+                {
+                    Site = "panel.deleteShelfWithLocks",
+                    Title = "Delete shelf",
+                    Message = $"Permanently delete shelf '{s.name}'?\n\n" +
+                        $"You currently hold SVN locks on {heldLockPaths.Count} of the shelved file(s). " +
+                        "Release those locks too, or keep them (e.g. if you'll re-shelve later)?",
+                    Buttons = new[]
+                    {
+                        $"Delete + Release {heldLockPaths.Count} lock(s)",
+                        "Cancel",
+                        "Delete only",
+                    },
+                    EnterButton = 1,
+                    SafeButton = 1,
+                });
                 if (choice == 1) return;
                 unlockToo = (choice == 0);
             }
 
             if (!ShelfService.DeleteShelf(s.name, out var why))
             {
-                EditorUtility.DisplayDialog("Delete failed", why ?? "Unknown error.", "OK");
+                FrgDialogs.Notice(NoticeSeverity.Error, "panel.deleteShelfFailed", "Delete failed", why ?? "Unknown error.");
                 return;
             }
 
@@ -905,7 +919,7 @@ namespace FRGVersionControl.UI
                 }
                 else
                 {
-                    EditorUtility.DisplayDialog("Shelve failed", result.reason, "OK");
+                    FrgDialogs.Notice(NoticeSeverity.Error, "panel.shelveFailed", "Shelve failed", result.reason);
                 }
                 Repaint();
             }, null);
@@ -946,7 +960,8 @@ namespace FRGVersionControl.UI
                     // Per-file resolution panel is a future polish item.
                     var conflictList = string.Join("\n  ", result.conflicts.Take(10).Select(c => "• " + c.relPath + " — " + c.detail));
                     string extra = result.conflicts.Count > 10 ? $"\n  …and {result.conflicts.Count - 10} more" : "";
-                    bool overwrite = EditorUtility.DisplayDialog(
+                    bool overwrite = FrgDialogs.ConfirmDestructive(
+                        "panel.restoreShelfConflicts",
                         "Shelf restore: conflicts",
                         $"{result.conflicts.Count} file(s) have changed since this shelf was created:\n\n  {conflictList}{extra}\n\n" +
                         "Overwrite the working-copy versions with the shelved bytes? Cannot be undone.",
@@ -962,7 +977,7 @@ namespace FRGVersionControl.UI
                 }
                 else
                 {
-                    EditorUtility.DisplayDialog("Restore failed", result.reason, "OK");
+                    FrgDialogs.Notice(NoticeSeverity.Error, "panel.restoreShelfFailed", "Restore failed", result.reason);
                 }
                 Repaint();
             }, null);
@@ -996,7 +1011,7 @@ namespace FRGVersionControl.UI
                 }
                 else
                 {
-                    EditorUtility.DisplayDialog("Restore failed", result.reason ?? "Unknown error.", "OK");
+                    FrgDialogs.Notice(NoticeSeverity.Error, "panel.restoreShelfOverwriteFailed", "Restore failed", result.reason ?? "Unknown error.");
                 }
                 Repaint();
             }, null);
@@ -1129,7 +1144,7 @@ namespace FRGVersionControl.UI
                                                 "Discard local changes for selected files. Cannot be undone."),
                                  EditorStyles.toolbarButton, GUILayout.Width(110)))
             {
-                _ = DoRevertSelectedAsync();
+                FrgDialogs.AfterDraw(this, "revertSelected", () => { _ = DoRevertSelectedAsync(); });
             }
             // Revert & Unlock Selected — reverts for ALL selected, additionally releases the
             // lock for any selected row you own ("K" lock state). Disabled when none of the
@@ -1144,7 +1159,7 @@ namespace FRGVersionControl.UI
                         "Non-locked selected files are simply reverted. Cannot be undone."),
                         EditorStyles.toolbarButton, GUILayout.Width(180)))
                 {
-                    _ = DoRevertAndUnlockSelectedAsync();
+                    FrgDialogs.AfterDraw(this, "revertUnlockSelected", () => { _ = DoRevertAndUnlockSelectedAsync(); });
                 }
             }
             // Add Selected to SVN — bulk-register untracked rows. Disabled when no Untracked
@@ -1824,7 +1839,7 @@ namespace FRGVersionControl.UI
                 ? $"Delete empty changelist '{name}'?"
                 : $"Delete changelist '{name}'? {memberCount} file(s) will be unassigned " +
                   "(file edits stay intact; only the changelist tag is cleared).";
-            if (!EditorUtility.DisplayDialog("Delete changelist", message, "Delete", "Cancel"))
+            if (!FrgDialogs.Confirm("panel.deleteChangelist", "Delete changelist", message, "Delete", "Cancel"))
                 return;
 
             var mode = memberCount == 0
@@ -1833,7 +1848,7 @@ namespace FRGVersionControl.UI
             var v = ChangelistService.Delete(name, mode);
             if (!v.ok)
             {
-                EditorUtility.DisplayDialog("Delete failed", v.reason, "OK");
+                FrgDialogs.Notice(NoticeSeverity.Error, "panel.deleteChangelistFailed", "Delete failed", v.reason);
                 return;
             }
             m_StatusBanner = $"Deleted changelist '{name}'.";
@@ -1875,7 +1890,7 @@ namespace FRGVersionControl.UI
                                 "Discard local edits for selected ignore-on-commit entries and restore each file to its upstream version."),
                                 EditorStyles.toolbarButton, GUILayout.Width(160)))
                         {
-                            _ = DoBulkClearOverrideAsync();
+                            FrgDialogs.AfterDraw(this, "clearOverrideSelected", () => { _ = DoBulkClearOverrideAsync(); });
                         }
                     }
                 },
@@ -2062,7 +2077,7 @@ namespace FRGVersionControl.UI
                         "Discard local edits and restore this file to the upstream version."),
                         GUILayout.Width(80), GUILayout.Height(18)))
                 {
-                    _ = ClearSingleOverrideAsync(r);
+                    FrgDialogs.AfterDraw(this, "clearOverride:" + r.path, () => { _ = ClearSingleOverrideAsync(r); });
                 }
                 bool upstreamLockReleased = FileLockManager.Instance != null
                                             && FileLockManager.Instance.GetFileLock(r.path) == null;
@@ -2073,7 +2088,7 @@ namespace FRGVersionControl.UI
                             "edits to a normal commit-ready state."),
                             GUILayout.Width(130), GUILayout.Height(18)))
                     {
-                        ConvertOverrideToLock(r);
+                        FrgDialogs.AfterDraw(this, "convertToLock:" + r.path, () => ConvertOverrideToLock(r));
                     }
                 }
             }
@@ -2249,7 +2264,7 @@ namespace FRGVersionControl.UI
             var res = ChangelistService.AssignPaths(paths, changelist);
             if (!res.ok)
             {
-                EditorUtility.DisplayDialog("Assign failed", res.reason, "OK");
+                FrgDialogs.Notice(NoticeSeverity.Error, "panel.assignChangelistFailed", "Assign failed", res.reason);
                 return;
             }
             m_StatusBanner = $"Assigned {paths.Length} file(s) to '{changelist}'.";
@@ -2272,7 +2287,8 @@ namespace FRGVersionControl.UI
                     startedDisplay = started.ToLocalTime().ToString("yyyy-MM-dd HH:mm");
                 }
                 EditorGUILayout.LabelField($"Started: {startedDisplay}", EditorStyles.miniLabel);
-                EditorGUILayout.LabelField($"Lock holder at start: {entry.lock_holder_at_start}", EditorStyles.miniLabel);
+                string holder = string.IsNullOrEmpty(entry.lock_holder_at_start) ? "nobody (saved when Unity closed)" : entry.lock_holder_at_start;
+                EditorGUILayout.LabelField($"Lock holder at start: {holder}", EditorStyles.miniLabel);
                 EditorGUILayout.LabelField($"Lock ID at start: {entry.lock_id_at_start}", EditorStyles.miniLabel);
             }
             else
@@ -2674,18 +2690,22 @@ namespace FRGVersionControl.UI
                              "remain as Untracked files after revert. Choose 'Revert & Delete Added' " +
                              "to also remove them (and their .meta siblings) from disk.\n\n" +
                              $"  {list}{suffix}";
-                int choice = EditorUtility.DisplayDialogComplex(
-                    "Revert Selected?",
-                    msg,
-                    "Revert",                  // 0 — just unschedule, leave files on disk
-                    "Cancel",                  // 1
-                    "Revert & Delete Added");  // 2 — also delete Added files from disk
+                int choice = FrgDialogs.Decide(new DialogSpec
+                {
+                    Site = "panel.revertSelectedWithAdded",
+                    Title = "Revert Selected?",
+                    Message = msg,
+                    Buttons = new[] { "Revert", "Cancel", "Revert & Delete Added" },
+                    EnterButton = 1,
+                    SafeButton = 1,
+                });
                 if (choice == 1) return;
                 deleteAdded = (choice == 2);
             }
             else
             {
-                bool ok = EditorUtility.DisplayDialog(
+                bool ok = FrgDialogs.ConfirmDestructive(
+                    "panel.revertSelected",
                     "Revert Selected?",
                     $"Discard local changes for {paths.Length} file(s)? This cannot be undone.\n\n" +
                     $"  {list}{suffix}",
@@ -2814,7 +2834,8 @@ namespace FRGVersionControl.UI
                     ? $"{lockedByMeCount} file(s) will be reverted + unlocked."
                     : $"{plainRevertCount} file(s) will be reverted (no locks held by you).";
 
-            bool ok = EditorUtility.DisplayDialog(
+            bool ok = FrgDialogs.ConfirmDestructive(
+                "panel.revertUnlockSelected",
                 "Revert & Unlock Selected?",
                 $"{countLine}\nLocal changes will be discarded; locks released where applicable. " +
                 $"Cannot be undone.\n\n  {list}{suffix}",
@@ -3225,7 +3246,8 @@ namespace FRGVersionControl.UI
 
         private async Task ClearSingleOverrideAsync(Row r)
         {
-            bool ok = EditorUtility.DisplayDialog(
+            bool ok = FrgDialogs.ConfirmDestructive(
+                "panel.clearOverride",
                 "Clear Ignore on Commit?",
                 $"Clear ignore-on-commit for '{Path.GetFileName(r.path)}'?\n\n" +
                 "Local changes will be discarded and the file restored to the upstream version.",
@@ -3281,7 +3303,8 @@ namespace FRGVersionControl.UI
 
             string list = string.Join("\n  ", paths.Take(10));
             string suffix = paths.Length > 10 ? $"\n  …and {paths.Length - 10} more" : "";
-            bool ok = EditorUtility.DisplayDialog(
+            bool ok = FrgDialogs.ConfirmDestructive(
+                "panel.clearOverrideSelected",
                 "Clear Ignore on Commit on Selected?",
                 $"Clear ignore-on-commit on {paths.Length} file(s)? Local edits will be discarded.\n\n  {list}{suffix}",
                 "Clear", "Cancel");
@@ -3416,7 +3439,7 @@ namespace FRGVersionControl.UI
             GUI.enabled = selectedCount > 0;
             if (GUILayout.Button($"Unlock Selected ({selectedCount})", EditorStyles.toolbarButton, GUILayout.Width(150)))
             {
-                BatchUnlockSelected(filteredLocks);
+                FrgDialogs.AfterDraw(this, "unlockSelected", () => BatchUnlockSelected(filteredLocks));
             }
             GUI.enabled = true;
 
@@ -3579,41 +3602,54 @@ namespace FRGVersionControl.UI
                 GUI.enabled = hasChanges;
                 if (GUILayout.Button("Revert & Unlock", GUILayout.Width(120)))
                 {
-                    if (EditorUtility.DisplayDialog("Revert and Unlock",
-                        $"This will revert all uncommitted changes to '{Path.GetFileName(fileLock.path)}' and unlock it.\n\nAre you sure?",
-                        "Yes", "Cancel"))
+                    FrgDialogs.AfterDraw(this, "lockAction:" + fileLock.path, () =>
                     {
-                        FileLockManager.Instance.RevertAndUnlockFile(fileLock.path);
-                        Repaint();
-                    }
+                        if (FrgDialogs.ConfirmDestructive("panel.revertUnlockLock",
+                            "Revert and Unlock",
+                            $"This will revert all uncommitted changes to '{Path.GetFileName(fileLock.path)}' and unlock it.\n\nAre you sure?",
+                            "Yes", "Cancel"))
+                        {
+                            FileLockManager.Instance.RevertAndUnlockFile(fileLock.path);
+                            Repaint();
+                        }
+                    });
                 }
                 GUI.enabled = true;
                 if (GUILayout.Button("Unlock", GUILayout.Width(70)))
                 {
-                    FileLockManager.Instance.UnlockFile(fileLock.path);
-                    Repaint();
+                    FrgDialogs.AfterDraw(this, "lockAction:" + fileLock.path, () =>
+                    {
+                        FileLockManager.Instance.UnlockFile(fileLock.path);
+                        Repaint();
+                    });
                 }
             }
             else if (isStale)
             {
                 if (GUILayout.Button("Force Unlock", GUILayout.Width(100)))
                 {
-                    if (ShowForceUnlockDialog(fileLock, isStale))
+                    FrgDialogs.AfterDraw(this, "lockAction:" + fileLock.path, () =>
                     {
-                        FileLockManager.Instance.UnlockFile(fileLock.path, force: true);
-                        Repaint();
-                    }
+                        if (ShowForceUnlockDialog(fileLock, isStale))
+                        {
+                            FileLockManager.Instance.UnlockFile(fileLock.path, force: true);
+                            Repaint();
+                        }
+                    });
                 }
             }
             else if (FileLockManager.Instance.IsUserAdmin())
             {
                 if (GUILayout.Button("Unlock", GUILayout.Width(70)))
                 {
-                    if (ShowForceUnlockDialog(fileLock, isStale))
+                    FrgDialogs.AfterDraw(this, "lockAction:" + fileLock.path, () =>
                     {
-                        FileLockManager.Instance.UnlockFile(fileLock.path, force: true);
-                        Repaint();
-                    }
+                        if (ShowForceUnlockDialog(fileLock, isStale))
+                        {
+                            FileLockManager.Instance.UnlockFile(fileLock.path, force: true);
+                            Repaint();
+                        }
+                    });
                 }
             }
         }
@@ -3665,7 +3701,7 @@ namespace FRGVersionControl.UI
                 message += "WARNING: This lock is fresh and the owner may be actively working on this file.\n" +
                            "Force unlocking may disrupt their work and cause potential conflicts.\n\n";
             message += "Are you sure you want to force unlock this file?";
-            return EditorUtility.DisplayDialog("Force Unlock", message, "Yes, Force Unlock", "Cancel");
+            return FrgDialogs.ConfirmDestructive("panel.forceUnlock", "Force Unlock", message, "Yes, Force Unlock", "Cancel");
         }
 
         private void BatchUnlockSelected(List<FileLock> allLocks)
@@ -3705,12 +3741,15 @@ namespace FRGVersionControl.UI
                 message += "\n⚠ WARNING: You are force unlocking fresh locks owned by others.\nThis may disrupt their work.\n";
             message += "\nAre you sure you want to proceed?";
 
-            int choice = EditorUtility.DisplayDialogComplex(
-                "Batch Unlock Confirmation",
-                message,
-                "Unlock All",
-                "Cancel",
-                myLocksWithChanges.Count > 0 ? "Revert & Unlock All" : "");
+            int choice = FrgDialogs.Decide(new DialogSpec
+            {
+                Site = "panel.batchUnlockConfirm",
+                Title = "Batch Unlock Confirmation",
+                Message = message,
+                Buttons = new[] { "Unlock All", "Cancel", myLocksWithChanges.Count > 0 ? "Revert & Unlock All" : "" },
+                EnterButton = 1,
+                SafeButton = 1,
+            });
             if (choice == 1) return;
 
             bool revertChanges = (choice == 2);
@@ -3737,9 +3776,11 @@ namespace FRGVersionControl.UI
                 if (result.GetFailed().Count > 10)
                     resultMessage += $"  ... and {result.GetFailed().Count - 10} more\n";
             }
-            EditorUtility.DisplayDialog(
+            FrgDialogs.Notice(
+                result.failureCount > 0 ? NoticeSeverity.Warning : NoticeSeverity.Info,
+                "panel.batchUnlockResult",
                 result.failureCount > 0 ? "Batch Unlock Completed with Errors" : "Batch Unlock Successful",
-                resultMessage, "OK");
+                resultMessage);
         }
 
         private void QuickUnlockCleanLocks(List<FileLock> allLocks)
@@ -3747,10 +3788,11 @@ namespace FRGVersionControl.UI
             var eligibleLocks = allLocks.Where(IsMyCleanLock).ToList();
             if (eligibleLocks.Count == 0)
             {
-                EditorUtility.DisplayDialog(
+                FrgDialogs.Notice(
+                    NoticeSeverity.Info,
+                    "panel.unlockUnmodifiedNone",
                     "Unlock Unmodified",
-                    "No unmodified locks found.\n\nAll your locks either have uncommitted changes or are already unlocked.",
-                    "OK");
+                    "No unmodified locks found.\n\nAll your locks either have uncommitted changes or are already unlocked.");
                 return;
             }
 
@@ -3771,9 +3813,11 @@ namespace FRGVersionControl.UI
                 if (result.GetFailed().Count > 10)
                     resultMessage += $"  ... and {result.GetFailed().Count - 10} more\n";
             }
-            EditorUtility.DisplayDialog(
+            FrgDialogs.Notice(
+                result.failureCount > 0 ? NoticeSeverity.Warning : NoticeSeverity.Info,
+                "panel.unlockUnmodifiedResult",
                 result.failureCount > 0 ? "Unlock Completed with Errors" : "Unlock Successful",
-                resultMessage, "OK");
+                resultMessage);
         }
 
         // ----------------------------------------------------------------

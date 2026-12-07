@@ -4,6 +4,8 @@ using System.IO;
 using UnityEditor;
 using UnityEngine;
 using FRGVersionControl.Core.Svn;
+using FRGVersionControl.Core.Dialogs;
+using FRGVersionControl.UI.Dialogs;
 
 namespace FRGVersionControl.Core.OverrideMode
 {
@@ -67,9 +69,10 @@ namespace FRGVersionControl.Core.OverrideMode
             }
         }
 
-        /// <summary>Maps the Mode A dialog's button (0 = Enter, 1 = Escape or closing the window, 2 = the
-        /// third button) to a choice. Only button 2 followed by a confirmed discard discards. Escape and
-        /// closing keep the edits and also mute Mode A warnings for every file until Unity restarts.</summary>
+        /// <summary>Maps the Mode A dialog's button (0 = "Keep my edits", also Enter, Escape, closing the
+        /// window and a Unity CLI close; 1 = "Keep my edits, mute these warnings"; 2 = "Discard my edits…")
+        /// to a choice. Only button 2 followed by a confirmed discard discards. Button 1 keeps the edits and
+        /// also mutes Mode A warnings for every file until Unity restarts.</summary>
         internal static ModeAChoice MapModeAChoice(int dialogButton, bool discardConfirmed)
         {
             if (dialogButton == 2 && discardConfirmed) return ModeAChoice.Discard;
@@ -96,25 +99,33 @@ namespace FRGVersionControl.Core.OverrideMode
             }
 
             string file = Path.GetFileName(entry.path);
-            int button = EditorUtility.DisplayDialogComplex(
-                "File changed on the server",
-                $"{file} changed on the server after you set Ignore on Commit on it " +
-                $"(you started from revision r{entry.pre_ignore_on_commit_revision}).\n\n" +
-                $"Path: {entry.path}\n\n" +
-                "Your local edits are kept unless you choose to discard them. Discarding throws away " +
-                "your local edits to this file and replaces it with the server's version.\n\n" +
-                "Keeping your edits silences this warning for this file until Unity restarts.",
-                "Keep my edits",
-                "Keep my edits, mute these warnings",
-                "Discard my edits…");
+            int button = FrgDialogs.Decide(new DialogSpec
+            {
+                Site = "override.changedOnServer",
+                Title = "File changed on the server",
+                Message = $"{file} changed on the server after you set Ignore on Commit on it " +
+                          $"(you started from revision r{entry.pre_ignore_on_commit_revision}).\n\n" +
+                          $"Path: {entry.path}\n\n" +
+                          "Your local edits are kept unless you choose to discard them. Discarding throws away " +
+                          "your local edits to this file and replaces it with the server's version.\n\n" +
+                          "Keeping your edits silences this warning for this file until Unity restarts.",
+                Buttons = new[] { "Keep my edits", "Keep my edits, mute these warnings", "Discard my edits…" },
+                EnterButton = 0,
+                SafeButton = 0,
+                SafeOutcome = "Your local edits are kept; this file isn't asked about again until Unity restarts.",
+            });
 
-            bool confirmed = button == 2 && IsDiscardConfirmed(EditorUtility.DisplayDialogComplex(
-                "Discard your local edits?",
-                $"This throws away your local edits to {file} and replaces the file with the server's " +
-                "version. This cannot be undone.\n\n" + entry.path,
-                "Keep my edits",
-                "Cancel",
-                "Discard my edits and update"));
+            bool confirmed = button == 2 && IsDiscardConfirmed(FrgDialogs.Decide(new DialogSpec
+            {
+                Site = "override.confirmDiscard",
+                Title = "Discard your local edits?",
+                Message = $"This throws away your local edits to {file} and replaces the file with the server's " +
+                          "version. This cannot be undone.\n\n" + entry.path,
+                Buttons = new[] { "Keep my edits", "Cancel", "Discard my edits and update" },
+                EnterButton = 0,
+                SafeButton = 1,
+                SafeOutcome = "Your local edits are kept.",
+            }));
 
             switch (MapModeAChoice(button, confirmed))
             {

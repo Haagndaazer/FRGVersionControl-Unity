@@ -1,0 +1,33 @@
+{
+    "name": "FRG.VersionControl.Editor.Tests.TextMeshPro",
+    "rootNamespace": "FRGVersionControl.Tests",
+    "references": [
+        "FRG.VersionControl.Editor",
+        "FRG.VersionControl.Editor.Tests",
+        "Unity.TextMeshPro",
+        "UnityEngine.TestRunner",
+        "UnityEditor.TestRunner"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": true,
+    "precompiledReferences": [
+        "nunit.framework.dll"
+    ],
+    "autoReferenced": false,
+    "defineConstraints": [
+        "UNITY_INCLUDE_TESTS",
+        "FRG_HAS_UGUI"
+    ],
+    "versionDefines": [
+        {
+            "name": "com.unity.ugui",
+            "expression": "2.0.0",
+            "define": "FRG_HAS_UGUI"
+        }
+    ],
+    "noEngineReferences": false
+}
